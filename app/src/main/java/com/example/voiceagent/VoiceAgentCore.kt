@@ -9,8 +9,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -26,12 +28,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.*
+import java.net.URL
 import java.util.UUID
 
 /** Shared lifecycle state consumed by [VoiceOrbAuto], [ShaderOrb], and [VoiceOrb]. */
@@ -390,14 +397,66 @@ fun VoiceOrb(state: AgentState, level: Float, modifier: Modifier = Modifier) {
     }
 }
 
+@Composable
+fun AppLogoBadge(
+    remoteLogoUrl: String? = null,
+    modifier: Modifier = Modifier
+) {
+    var remoteBitmap by remember(remoteLogoUrl) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(remoteLogoUrl) {
+        if (remoteLogoUrl.isNullOrBlank()) {
+            remoteBitmap = null
+            return@LaunchedEffect
+        }
+        remoteBitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                URL(remoteLogoUrl).openStream().use { stream ->
+                    BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                }
+            }.getOrNull()
+        }
+    }
+
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier = modifier
+            .size(34.dp)
+            .clip(shape)
+            .border(1.dp, Color.White.copy(alpha = 0.16f), shape)
+    ) {
+        val bmp = remoteBitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = "App logo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Image(
+                painter = painterResource(id = R.drawable.app_logo),
+                contentDescription = "App logo",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
 /**
  * Streamlined live-streaming screen:
- *  - Glowing shader orb ([VoiceOrbAuto])
+ *  - Top-left [AppLogoBadge] (updates via rebuild or optional [remoteLogoUrl])
+ *  - Glowing shader orb ([ThoughtOrbAuto]) inside a circular liquid-glass frame
  *  - Glassmorphic status pill
  *  - Live streaming assistant text alongside the orb (background worker internals stay hidden)
  */
 @Composable
-fun CallScreen(controller: ReactiveAgentController, modifier: Modifier = Modifier) {
+fun CallScreen(
+    controller: ReactiveAgentController,
+    modifier: Modifier = Modifier,
+    remoteLogoUrl: String? = null
+) {
     val ui by controller.uiState.collectAsState()
     var draft by remember { mutableStateOf("") }
 
@@ -420,7 +479,15 @@ fun CallScreen(controller: ReactiveAgentController, modifier: Modifier = Modifie
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Spacer(Modifier.weight(0.35f))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppLogoBadge(remoteLogoUrl = remoteLogoUrl)
+            }
+
+            Spacer(Modifier.weight(0.28f))
 
             // Refracting ThoughtOrb inside a circular liquid-glass bubble
             Surface(
