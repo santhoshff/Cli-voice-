@@ -52,7 +52,7 @@ enum class LlmProvider(val displayName: String, val defaultBaseUrl: String, val 
     GEMINI(
         displayName = "Gemini",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/models",
-        defaultModel = "gemini-2.5-flash"
+        defaultModel = "gemini-3.5-flash-lite"
     ),
     OPENAI_COMPAT(
         displayName = "OpenAI / Custom",
@@ -87,7 +87,12 @@ class LlmSettingsStore(
         val provider = runCatching { LlmProvider.valueOf(providerName) }.getOrDefault(LlmProvider.GEMINI)
         val savedKey = prefs.getString("api_key", "") ?: ""
         val effectiveKey = savedKey.ifBlank { buildTimeGeminiKey }
-        val model = prefs.getString("model", provider.defaultModel)?.ifBlank { provider.defaultModel } ?: provider.defaultModel
+        val rawModel = prefs.getString("model", provider.defaultModel)?.ifBlank { provider.defaultModel } ?: provider.defaultModel
+        val model = if (provider == LlmProvider.GEMINI && rawModel == "gemini-2.5-flash") {
+            "gemini-3.5-flash-lite"
+        } else {
+            rawModel
+        }
         val baseUrl = prefs.getString("base_url", provider.defaultBaseUrl)?.ifBlank { provider.defaultBaseUrl } ?: provider.defaultBaseUrl
         val voiceName = prefs.getString("voice_preset", VoicePreset.NOVA.name) ?: VoicePreset.NOVA.name
         val voicePreset = runCatching { VoicePreset.valueOf(voiceName) }.getOrDefault(VoicePreset.NOVA)
@@ -126,7 +131,7 @@ class ConfigurableModelGateway(
 
         if (cfg.apiKey.isBlank() && !isCustomLocal) {
             return flow {
-                val msg = "No API key set yet. Tap the Settings icon at the top-right to paste your Gemini or OpenAI-compatible key."
+                val msg = "No API key set yet. Tap the app logo at the top-left to paste your Gemini or OpenAI-compatible key."
                 msg.split(" ").forEachIndexed { idx, w ->
                     emit(if (idx == 0) w else " $w")
                     delay(40)
@@ -150,11 +155,19 @@ class ConfigurableModelGateway(
     }
 }
 
+private fun extractApiErrorMessage(statusCode: Int, rawBody: String?): String {
+    if (rawBody.isNullOrBlank()) return "HTTP $statusCode"
+    return runCatching {
+        val msg = JSONObject(rawBody).optJSONObject("error")?.optString("message").orEmpty()
+        if (msg.isNotBlank()) "HTTP $statusCode: $msg" else "HTTP $statusCode: $rawBody"
+    }.getOrDefault("HTTP $statusCode: $rawBody")
+}
+
 /**
  * Streams live text deltas from a Gemini `streamGenerateContent?alt=sse` endpoint.
  */
 class GeminiSseModelGateway(
-    private val model: String = "gemini-2.5-flash",
+    private val model: String = "gemini-3.5-flash-lite",
     private val apiKeyProvider: () -> String,
     private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models"
 ) : StreamingModelGateway {
@@ -186,8 +199,8 @@ class GeminiSseModelGateway(
             }
 
             if (conn.responseCode !in 200..299) {
-                val err = conn.errorStream?.bufferedReader()?.readText() ?: "HTTP ${conn.responseCode}"
-                throw IllegalStateException("HTTP ${conn.responseCode}: $err")
+                val err = conn.errorStream?.bufferedReader()?.readText()
+                throw IllegalStateException(extractApiErrorMessage(conn.responseCode, err))
             }
 
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->

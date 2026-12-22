@@ -821,6 +821,36 @@ fun LlmSettingsDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                val quickModels = if (provider == LlmProvider.GEMINI) {
+                    listOf("gemini-3.5-flash-lite", "gemini-3.5-flash")
+                } else {
+                    listOf("gpt-4o-mini", "gpt-4.1-mini")
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    quickModels.forEach { presetModel ->
+                        val active = model == presetModel
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (active) Color(0xFF2B5CFF).copy(alpha = 0.35f) else Color.White.copy(alpha = 0.06f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = if (active) 0.5f else 0.12f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable(role = Role.Button) { model = presetModel }
+                        ) {
+                            Text(
+                                text = presetModel,
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 6.dp, horizontal = 6.dp)
+                            )
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = baseUrl,
                     onValueChange = { baseUrl = it },
