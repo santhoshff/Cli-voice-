@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import java.net.URL
 import java.util.UUID
@@ -124,9 +125,8 @@ class ReactiveAgentController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = System::currentTimeMillis
 ) {
-    private val _events = MutableSharedFlow<AgentEvent>(
-        replay = 0,
-        extraBufferCapacity = 64,
+    private val _events = Channel<AgentEvent>(
+        capacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
@@ -144,7 +144,7 @@ class ReactiveAgentController(
 
     init {
         scope.launch {
-            _events.collect { event ->
+            for (event in _events) {
                 when (event) {
                     is AgentEvent.VoiceFrame -> handleVoiceFrame(event)
                     is AgentEvent.UserUtterance -> handleUtterance(event)
@@ -159,7 +159,7 @@ class ReactiveAgentController(
     }
 
     fun emit(event: AgentEvent) {
-        _events.tryEmit(event)
+        _events.trySend(event)
     }
 
     fun submitVoiceOrText(input: String) {

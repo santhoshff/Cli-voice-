@@ -155,10 +155,12 @@ class ReactiveAgentControllerTest {
         controller.setLiveMode(true)
         controller.submitVoiceOrText("Explain quantum latency")
         advanceTimeBy(100L)
+        testScheduler.runCurrent()
         assertEquals("First part", controller.uiState.value.streamedReply)
         assertTrue(controller.uiState.value.isStreaming)
 
         controller.interruptAndCancel()
+        testScheduler.runCurrent()
         advanceTimeBy(10_000L)
         advanceUntilIdle()
 
