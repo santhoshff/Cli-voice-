@@ -24,12 +24,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.sqrt
@@ -176,72 +176,67 @@ private fun extractApiErrorMessage(statusCode: Int, rawBody: String?): String {
 class GeminiSseModelGateway(
     private val model: String = "gemini-3.5-flash-lite",
     private val apiKeyProvider: () -> String,
-    private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models"
+    private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models",
+    private val client: OkHttpClient = SharedHttp.client
 ) : StreamingModelGateway {
 
     override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> = flow {
         val endpoint = "${baseUrl.trimEnd('/')}/$model:streamGenerateContent?alt=sse"
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("x-goog-api-key", apiKeyProvider())
-        }
-
-        try {
-            val contents = JSONArray()
-            history.forEach { turn ->
-                contents.put(
-                    JSONObject()
-                        .put("role", if (turn.role == "model") "model" else "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", turn.text)))
-                )
-            }
+        val contents = JSONArray()
+        history.forEach { turn ->
             contents.put(
                 JSONObject()
-                    .put("role", "user")
-                    .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                    .put("role", if (turn.role == "model") "model" else "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", turn.text)))
             )
+        }
+        contents.put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+        )
 
-            val payload = JSONObject()
-                .put(
-                    "systemInstruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", VOICE_SYSTEM_PROMPT)))
-                )
-                .put("contents", contents)
+        val payload = JSONObject()
+            .put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", VOICE_SYSTEM_PROMPT)))
+            )
+            .put("contents", contents)
 
-            conn.outputStream.use { os ->
-                os.write(payload.toString().toByteArray(Charsets.UTF_8))
+        val request = Request.Builder()
+            .url(endpoint)
+            .header("x-goog-api-key", apiKeyProvider())
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val err = response.body?.string()
+                throw IllegalStateException(extractApiErrorMessage(response.code, err))
             }
 
-            if (conn.responseCode !in 200..299) {
-                val err = conn.errorStream?.bufferedReader()?.readText()
-                throw IllegalStateException(extractApiErrorMessage(conn.responseCode, err))
-            }
+            val source = response.body?.source() ?: return@use
+            while (currentCoroutineContext().isActive) {
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val jsonStr = line.removePrefix("data:").trim()
+                if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
 
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                while (currentCoroutineContext().isActive) {
-                    val line = reader.readLine() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val jsonStr = line.removePrefix("data:").trim()
-                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
-
-                    val root = JSONObject(jsonStr)
-                    val candidates = root.optJSONArray("candidates") ?: continue
-                    val first = candidates.optJSONObject(0) ?: continue
-                    val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: continue
-                    for (i in 0 until parts.length()) {
-                        val delta = parts.optJSONObject(i)?.optString("text").orEmpty()
-                        if (delta.isNotEmpty()) emit(delta)
-                    }
+                val root = JSONObject(jsonStr)
+                val candidates = root.optJSONArray("candidates") ?: continue
+                val first = candidates.optJSONObject(0) ?: continue
+                val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: continue
+                for (i in 0 until parts.length()) {
+                    val delta = parts.optJSONObject(i)?.optString("text").orEmpty()
+                    if (delta.isNotEmpty()) emit(delta)
                 }
             }
-        } finally {
-            conn.disconnect()
         }
     }.flowOn(Dispatchers.IO)
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
 }
 
 /**
@@ -250,65 +245,60 @@ class GeminiSseModelGateway(
 class OpenAiCompatSseModelGateway(
     private val model: String,
     private val apiKeyProvider: () -> String,
-    private val baseUrl: String
+    private val baseUrl: String,
+    private val client: OkHttpClient = SharedHttp.client
 ) : StreamingModelGateway {
 
     override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> = flow {
         val cleanBase = baseUrl.trimEnd('/')
         val endpoint = if (cleanBase.endsWith("/chat/completions")) cleanBase else "$cleanBase/chat/completions"
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-            val key = apiKeyProvider()
-            if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
+
+        val messages = JSONArray()
+        messages.put(JSONObject().put("role", "system").put("content", VOICE_SYSTEM_PROMPT))
+        history.forEach { turn ->
+            messages.put(
+                JSONObject()
+                    .put("role", if (turn.role == "model") "assistant" else "user")
+                    .put("content", turn.text)
+            )
         }
+        messages.put(JSONObject().put("role", "user").put("content", prompt))
 
-        try {
-            val messages = JSONArray()
-            messages.put(JSONObject().put("role", "system").put("content", VOICE_SYSTEM_PROMPT))
-            history.forEach { turn ->
-                messages.put(
-                    JSONObject()
-                        .put("role", if (turn.role == "model") "assistant" else "user")
-                        .put("content", turn.text)
-                )
-            }
-            messages.put(JSONObject().put("role", "user").put("content", prompt))
+        val payload = JSONObject()
+            .put("model", model)
+            .put("stream", true)
+            .put("messages", messages)
 
-            val payload = JSONObject()
-                .put("model", model)
-                .put("stream", true)
-                .put("messages", messages)
+        val builder = Request.Builder()
+            .url(endpoint)
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+        val key = apiKeyProvider()
+        if (key.isNotBlank()) builder.header("Authorization", "Bearer $key")
 
-            conn.outputStream.use { os ->
-                os.write(payload.toString().toByteArray(Charsets.UTF_8))
+        client.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) {
+                val err = response.body?.string()
+                throw IllegalStateException(extractApiErrorMessage(response.code, err))
             }
 
-            if (conn.responseCode !in 200..299) {
-                val err = conn.errorStream?.bufferedReader()?.readText()
-                throw IllegalStateException(extractApiErrorMessage(conn.responseCode, err))
-            }
+            val source = response.body?.source() ?: return@use
+            while (currentCoroutineContext().isActive) {
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val jsonStr = line.removePrefix("data:").trim()
+                if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
 
-            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                while (currentCoroutineContext().isActive) {
-                    val line = reader.readLine() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val jsonStr = line.removePrefix("data:").trim()
-                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
-
-                    val root = JSONObject(jsonStr)
-                    val choices = root.optJSONArray("choices") ?: continue
-                    val delta = choices.optJSONObject(0)?.optJSONObject("delta")?.optString("content").orEmpty()
-                    if (delta.isNotEmpty()) emit(delta)
-                }
+                val root = JSONObject(jsonStr)
+                val choices = root.optJSONArray("choices") ?: continue
+                val delta = choices.optJSONObject(0)?.optJSONObject("delta")?.optString("content").orEmpty()
+                if (delta.isNotEmpty()) emit(delta)
             }
-        } finally {
-            conn.disconnect()
         }
     }.flowOn(Dispatchers.IO)
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
 }
 
 /**

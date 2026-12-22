@@ -120,7 +120,9 @@ class ReactiveAgentController(
     private val workerExecutor: AgentWorkerExecutor = DefaultAgentWorkerExecutor(),
     private val modelGateway: StreamingModelGateway = LocalDemoModelGateway(),
     var speechSink: VoiceSpeechSink? = null,
-    var deviceActionHandler: ((String) -> String?)? = null
+    var deviceActionHandler: ((String) -> String?)? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clockMs: () -> Long = System::currentTimeMillis
 ) {
     private val _events = MutableSharedFlow<AgentEvent>(
         replay = 0,
@@ -183,6 +185,61 @@ class ReactiveAgentController(
         }
     }
 
+    fun applyLiveState(agentState: AgentState, label: String, level: Float) {
+        _uiState.update { state ->
+            state.copy(
+                agentState = agentState,
+                statusLabel = label,
+                orbLevel = level.coerceIn(0f, 1f),
+                isStreaming = agentState == AgentState.SPEAKING && state.isStreaming
+            )
+        }
+    }
+
+    fun setLiveUserTranscript(chunk: String, resetTurn: Boolean) {
+        val clean = chunk.trim()
+        if (clean.isEmpty()) return
+        _uiState.update { state ->
+            val updated = if (resetTurn || state.userTranscript.isBlank()) {
+                clean
+            } else {
+                val joined = (state.userTranscript + " " + clean).trim()
+                if (joined.length > 220) clean else joined
+            }
+            state.copy(
+                userTranscript = updated,
+                streamedReply = if (resetTurn) "" else state.streamedReply
+            )
+        }
+    }
+
+    fun appendLiveAssistantText(delta: String, turnComplete: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                isStreaming = !turnComplete,
+                streamedReply = if (delta.isNotEmpty()) state.streamedReply + delta else state.streamedReply,
+                agentState = if (turnComplete && state.isLiveMode) AgentState.LISTENING else if (!turnComplete) AgentState.SPEAKING else state.agentState,
+                statusLabel = if (turnComplete && state.isLiveMode) "Listening" else if (!turnComplete) "Speaking" else state.statusLabel,
+                orbLevel = if (turnComplete) 0f else state.orbLevel
+            )
+        }
+    }
+
+    fun reportLiveError(message: String) {
+        awaitingSpeechPlayback = false
+        _uiState.update { state ->
+            state.copy(
+                isLiveMode = false,
+                isDictating = false,
+                agentState = AgentState.IDLE,
+                statusLabel = "Error",
+                orbLevel = 0f,
+                isStreaming = false,
+                streamedReply = message
+            )
+        }
+    }
+
     fun setDictating(active: Boolean) {
         _uiState.update {
             val keepSpeaking = it.agentState == AgentState.SPEAKING || it.agentState == AgentState.THINKING
@@ -242,7 +299,7 @@ class ReactiveAgentController(
         if (text.isEmpty()) return
 
         // De-duplicate identical SpeechRecognizer callbacks fired within 1.8s
-        val now = System.currentTimeMillis()
+        val now = clockMs()
         if (text.equals(lastUtteranceText, ignoreCase = true) && (now - lastUtteranceMs) < 1800L) {
             return
         }
@@ -364,7 +421,7 @@ class ReactiveAgentController(
             )
         }
 
-        activeStreamJob = scope.launch(Dispatchers.IO) {
+        activeStreamJob = scope.launch(ioDispatcher) {
             val replyBuilder = StringBuilder()
             try {
                 var idx = 0
@@ -777,13 +834,19 @@ fun LlmSettingsDialog(
     initial: LlmConfig,
     onPreviewVoice: (VoicePreset) -> Unit,
     onDismiss: () -> Unit,
-    onSave: (LlmConfig) -> Unit
+    onSave: (LlmConfig) -> Unit,
+    onDiscoverModels: suspend (String, String) -> Result<DiscoveredModels> = { key, url ->
+        ModelDiscoveryService.discoverModels(apiKey = key, baseUrl = url)
+    }
 ) {
+    val scope = rememberCoroutineScope()
     var provider by remember(initial) { mutableStateOf(initial.provider) }
     var apiKey by remember(initial) { mutableStateOf(initial.apiKey) }
     var model by remember(initial) { mutableStateOf(initial.model) }
     var baseUrl by remember(initial) { mutableStateOf(initial.baseUrl) }
     var voicePreset by remember(initial) { mutableStateOf(initial.voicePreset) }
+    var detectingModels by remember { mutableStateOf(false) }
+    var detectStatus by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -822,6 +885,7 @@ fun LlmSettingsDialog(
                                         if (model == provider.defaultModel) model = p.defaultModel
                                         if (baseUrl == provider.defaultBaseUrl) baseUrl = p.defaultBaseUrl
                                         provider = p
+                                        detectStatus = null
                                     }
                                 }
                         ) {
@@ -838,12 +902,58 @@ fun LlmSettingsDialog(
 
                 OutlinedTextField(
                     value = apiKey,
-                    onValueChange = { apiKey = it },
+                    onValueChange = {
+                        apiKey = it
+                        detectStatus = null
+                    },
                     label = { Text("Paste API Key") },
                     placeholder = { Text("AIza... or sk-...") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                if (provider == LlmProvider.GEMINI) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val trimmedKey = apiKey.trim()
+                                if (trimmedKey.isEmpty()) {
+                                    detectStatus = "Paste your Gemini API key first."
+                                    return@OutlinedButton
+                                }
+                                detectingModels = true
+                                detectStatus = "Testing key & discovering models..."
+                                scope.launch {
+                                    val result = onDiscoverModels(trimmedKey, baseUrl)
+                                    detectingModels = false
+                                    result.onSuccess { discovered ->
+                                        discovered.bestTextModel?.let { model = it }
+                                        val liveLabel = discovered.bestLiveModel ?: "auto-fallback"
+                                        val textLabel = discovered.bestTextModel ?: model
+                                        detectStatus = "OK • Live: $liveLabel • Text: $textLabel"
+                                    }.onFailure { err ->
+                                        detectStatus = err.message ?: "Model discovery failed"
+                                    }
+                                }
+                            },
+                            enabled = !detectingModels,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (detectingModels) "Testing Key..." else "Test Key & Auto-Detect Models")
+                        }
+                    }
+                    detectStatus?.let { statusMsg ->
+                        Text(
+                            text = statusMsg,
+                            color = if (statusMsg.startsWith("OK")) Color(0xFF4ADE80) else Color(0xFFFCA5A5),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
 
                 OutlinedTextField(
                     value = model,
