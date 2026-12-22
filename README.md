@@ -1,32 +1,20 @@
 # Cli-voice-
 
-Reactive voice-agent UI and shader components for Android (Jetpack Compose + AGSL) and iOS (SwiftUI).
+Android (Jetpack Compose + AGSL) and iOS (SwiftUI) voice-agent UI with automated APK builds via GitHub Actions.
 
 ## Structure
 
-- `android/VoiceOrbShader.kt` — Original AGSL `ShaderOrb` + `VoiceOrbAuto` API 33+ fallback wrapper.
-- `android/ThoughtOrbShader.kt` — Android 13+ AGSL port of `thoughtOrbSiriWave` (`ThoughtShaderOrb` / `ThoughtOrbAuto`) with equatorial taper, shell refraction, chromatic rim dispersion, and voice-level reactivity.
-- `android/VoiceAgentCore.kt` — Streamlined `ReactiveAgentController`, `StreamingModelGateway`, `VoiceOrb` Phase-1 Canvas fallback, and `CallScreen` Compose layout with a circular liquid-glass orb frame and live token streaming.
-- `android/LiveModelBridge.kt` — `GeminiSseModelGateway` (SSE token streaming via `HttpURLConnection`) and `MicRmsMeter` (`AudioRecord` RMS metering).
-- `ios/ThoughtAgentStore.swift` — `@MainActor @Observable` `ThoughtAgentStore`, cooperative background `ThoughtWorkerProtocol`, and `ThoughtAgentView` bindings for `ThoughtOrb`.
+- `app/src/main/java/com/example/voiceagent/`
+  - `MainActivity.kt` — App entry point requesting `RECORD_AUDIO` and wiring `ReactiveAgentController` + `MicRmsMeter` + `CallScreen`.
+  - `VoiceOrbShader.kt` — Original AGSL `ShaderOrb` + `VoiceOrbAuto`.
+  - `ThoughtOrbShader.kt` — Android 13+ AGSL port of `thoughtOrbSiriWave` (`ThoughtShaderOrb` / `ThoughtOrbAuto`) with shell refraction, chromatic rim dispersion, and voice reactivity.
+  - `VoiceAgentCore.kt` — `ReactiveAgentController`, `StreamingModelGateway`, `VoiceOrb` Phase-1 Canvas fallback, and `CallScreen` Compose layout.
+  - `LiveModelBridge.kt` — `GeminiSseModelGateway` (SSE token streaming) and `MicRmsMeter` (`AudioRecord` RMS metering).
+- `ios/ThoughtAgentStore.swift` — `@MainActor @Observable` `ThoughtAgentStore` and `ThoughtAgentView` for `ThoughtOrb`.
+- `.github/workflows/build-apk.yml` — Builds `app-debug.apk` on push to `main` and uploads it as `cli-voice-debug-apk`.
 
-## Quick Start (Android)
+## Building the APK in GitHub Actions
 
-1. Copy the files under `android/` into your app's `com.example.voiceagent` package.
-2. Add `INTERNET` and `RECORD_AUDIO` permissions to `AndroidManifest.xml`.
-3. Provide your API key or backend proxy via `BuildConfig` / `local.properties` and wire `ReactiveAgentController`:
-
-```kotlin
-val scope = rememberCoroutineScope()
-val controller = remember {
-    ReactiveAgentController(
-        scope = scope,
-        modelGateway = GeminiSseModelGateway(
-            model = "gemini-2.5-flash",
-            apiKeyProvider = { BuildConfig.GEMINI_API_KEY }
-        )
-    )
-}
-val micMeter = remember { MicRmsMeter(controller, scope) }
-CallScreen(controller = controller)
-```
+1. (Optional) Add `GEMINI_API_KEY` under **Settings → Secrets and variables → Actions** to enable live Gemini streaming in the built APK (otherwise it uses `LocalDemoModelGateway`).
+2. Push to `main` or run **Build Android APK** manually from the **Actions** tab.
+3. Download the `cli-voice-debug-apk` artifact from the completed workflow run.
