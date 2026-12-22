@@ -456,6 +456,8 @@ fun VoiceOrb(state: AgentState, level: Float, modifier: Modifier = Modifier) {
 @Composable
 fun AppLogoBadge(
     remoteLogoUrl: String? = null,
+    configured: Boolean = false,
+    onClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var remoteBitmap by remember(remoteLogoUrl) { mutableStateOf<ImageBitmap?>(null) }
@@ -475,48 +477,63 @@ fun AppLogoBadge(
     }
 
     val shape = RoundedCornerShape(10.dp)
-    Box(
-        modifier = modifier
-            .size(34.dp)
-            .clip(shape)
-            .border(1.dp, Color.White.copy(alpha = 0.16f), shape)
-    ) {
-        val bmp = remoteBitmap
-        if (bmp != null) {
-            Image(
-                bitmap = bmp,
-                contentDescription = "App logo",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Image(
-                painter = painterResource(id = R.drawable.app_logo),
-                contentDescription = "App logo",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(shape)
+                .border(1.dp, Color.White.copy(alpha = 0.18f), shape)
+                .clickable(role = Role.Button, onClick = onClick)
+        ) {
+            val bmp = remoteBitmap
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = "App settings",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Image(
+                    painter = painterResource(id = R.drawable.app_logo),
+                    contentDescription = "App settings",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
+        // Subtle status dot: green when connected, amber when API key is missing
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .size(9.dp)
+                .clip(CircleShape)
+                .background(if (configured) Color(0xFF22C55E) else Color(0xFFF59E0B))
+                .border(1.5.dp, Color(0xFF080A10), CircleShape)
+        )
     }
 }
 
 /**
  * Streamlined live-streaming screen:
- *  - Top-left [AppLogoBadge] (updates via rebuild or optional [remoteLogoUrl])
- *  - Glowing shader orb ([ThoughtOrbAuto]) inside a circular liquid-glass frame
- *  - Glassmorphic status pill
- *  - Live streaming assistant text alongside the orb (background worker internals stay hidden)
+ *  - Tapping [AppLogoBadge] opens API key, model, and 6-voice settings
+ *  - Pure glowing shader orb ([ThoughtOrbAuto]) centered with no outer ring overlay
+ *  - Glassmorphic status pill + [TextReveal] animated text + streaming response
  */
 @Composable
 fun CallScreen(
     controller: ReactiveAgentController,
     modifier: Modifier = Modifier,
     remoteLogoUrl: String? = null,
+    llmConfig: LlmConfig = LlmConfig(),
+    onSaveLlmConfig: (LlmConfig) -> Unit = {},
+    onPreviewVoice: (VoicePreset) -> Unit = {},
     onMicClick: () -> Unit = {},
     onLiveToggle: () -> Unit = {}
 ) {
     val ui by controller.uiState.collectAsState()
     var draft by remember { mutableStateOf("") }
+    var showSettings by remember { mutableStateOf(false) }
 
     val glassFill = Color.White.copy(alpha = 0.08f)
     val glassBorder = Color.White.copy(alpha = 0.14f)
@@ -542,28 +559,23 @@ fun CallScreen(
                 horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                AppLogoBadge(remoteLogoUrl = remoteLogoUrl)
+                AppLogoBadge(
+                    remoteLogoUrl = remoteLogoUrl,
+                    configured = llmConfig.apiKey.isNotBlank(),
+                    onClick = { showSettings = true }
+                )
             }
 
             Spacer(Modifier.weight(0.28f))
 
-            // Refracting ThoughtOrb inside a circular liquid-glass bubble
-            Surface(
-                shape = CircleShape,
-                color = glassFill,
-                border = BorderStroke(1.dp, glassBorder),
-                modifier = Modifier.size(196.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                    ThoughtOrbAuto(
-                        state = ui.agentState,
-                        level = ui.orbLevel,
-                        modifier = Modifier.size(168.dp)
-                    )
-                }
-            }
+            // Pure glowing ThoughtOrb directly in the center (no outer ring overlay)
+            ThoughtOrbAuto(
+                state = ui.agentState,
+                level = ui.orbLevel,
+                modifier = Modifier.size(210.dp)
+            )
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
 
             // Glassmorphic status pill (Ready / Listening / Thinking / Speaking)
             Surface(
@@ -588,7 +600,7 @@ fun CallScreen(
 
             Spacer(Modifier.height(22.dp))
 
-            // Live streaming response + user prompt (no noisy worker logs)
+            // Live streaming response + TextReveal empty state / cards
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -597,6 +609,21 @@ fun CallScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (ui.userTranscript.isBlank() && ui.streamedReply.isBlank() && ui.latestCard == null) {
+                    TextReveal(
+                        text = if (llmConfig.apiKey.isBlank()) {
+                            "Tap the logo to connect your API key."
+                        } else {
+                            "Ready when you are."
+                        },
+                        highlights = if (llmConfig.apiKey.isBlank()) listOf("logo") else listOf("Ready"),
+                        preset = RevealPreset.RISE,
+                        textAlign = TextAlign.Center,
+                        color = Color.White.copy(alpha = 0.88f),
+                        textStyle = MaterialTheme.typography.titleMedium
+                    )
+                }
+
                 AnimatedVisibility(visible = ui.userTranscript.isNotBlank()) {
                     Text(
                         text = ui.userTranscript,
@@ -628,10 +655,12 @@ fun CallScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
+                            TextReveal(
                                 text = card.title,
+                                preset = RevealPreset.RISE,
+                                trigger = card.id,
                                 color = Color.White,
-                                style = MaterialTheme.typography.titleSmall
+                                textStyle = MaterialTheme.typography.titleSmall
                             )
                             Text(
                                 text = card.body,
@@ -696,7 +725,178 @@ fun CallScreen(
                 )
             }
         }
+
+        if (showSettings) {
+            LlmSettingsDialog(
+                initial = llmConfig,
+                onPreviewVoice = onPreviewVoice,
+                onDismiss = { showSettings = false },
+                onSave = { updated ->
+                    onSaveLlmConfig(updated)
+                    showSettings = false
+                }
+            )
+        }
     }
+}
+
+@Composable
+fun LlmSettingsDialog(
+    initial: LlmConfig,
+    onPreviewVoice: (VoicePreset) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (LlmConfig) -> Unit
+) {
+    var provider by remember(initial) { mutableStateOf(initial.provider) }
+    var apiKey by remember(initial) { mutableStateOf(initial.apiKey) }
+    var model by remember(initial) { mutableStateOf(initial.model) }
+    var baseUrl by remember(initial) { mutableStateOf(initial.baseUrl) }
+    var voicePreset by remember(initial) { mutableStateOf(initial.voicePreset) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF111521),
+        titleContentColor = Color.White,
+        textContentColor = Color.White,
+        title = {
+            Text("Model & Voice Settings", style = MaterialTheme.typography.titleMedium)
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    "Provider",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    LlmProvider.entries.forEach { p ->
+                        val selected = p == provider
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) Color(0xFF2B5CFF) else Color.White.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = if (selected) 0.5f else 0.14f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable(role = Role.Button) {
+                                    if (provider != p) {
+                                        if (model == provider.defaultModel) model = p.defaultModel
+                                        if (baseUrl == provider.defaultBaseUrl) baseUrl = p.defaultBaseUrl
+                                        provider = p
+                                    }
+                                }
+                        ) {
+                            Text(
+                                text = p.displayName,
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp)
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("Paste API Key") },
+                    placeholder = { Text("AIza... or sk-...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = { model = it },
+                    label = { Text("Model") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it },
+                    label = { Text("Base URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    "Voice (tap to preview)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+
+                VoicePreset.entries.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        pair.forEach { preset ->
+                            val selected = preset == voicePreset
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) Color(0xFF22D3EE).copy(alpha = 0.18f) else Color.White.copy(alpha = 0.06f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) Color(0xFF22D3EE) else Color.White.copy(alpha = 0.12f)
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(role = Role.Button) {
+                                        voicePreset = preset
+                                        onPreviewVoice(preset)
+                                    }
+                            ) {
+                                Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                    Text(
+                                        text = preset.displayName,
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                    Text(
+                                        text = preset.genderLabel,
+                                        color = Color.White.copy(alpha = 0.65f),
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        LlmConfig(
+                            provider = provider,
+                            apiKey = apiKey,
+                            model = model,
+                            baseUrl = baseUrl,
+                            voicePreset = voicePreset
+                        )
+                    )
+                }
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = Color.White.copy(alpha = 0.75f))
+            }
+        }
+    )
 }
 
 @Composable
@@ -826,4 +1026,5 @@ fun LiveVoiceSparkleButton(
         }
     }
 }
+
 

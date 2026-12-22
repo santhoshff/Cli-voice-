@@ -31,13 +31,16 @@ private fun VoiceAgentRoot() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val controller = remember(scope) {
-        val gateway: StreamingModelGateway = if (BuildConfig.GEMINI_API_KEY.isNotBlank()) {
-            GeminiSseModelGateway(apiKeyProvider = { BuildConfig.GEMINI_API_KEY })
-        } else {
-            LocalDemoModelGateway()
-        }
-        ReactiveAgentController(scope = scope, modelGateway = gateway)
+    val settingsStore = remember(context) {
+        LlmSettingsStore(context = context, buildTimeGeminiKey = BuildConfig.GEMINI_API_KEY)
+    }
+    val llmConfig by settingsStore.config.collectAsState()
+
+    val controller = remember(scope, settingsStore) {
+        ReactiveAgentController(
+            scope = scope,
+            modelGateway = ConfigurableModelGateway(settingsStore)
+        )
     }
 
     val ui by controller.uiState.collectAsState()
@@ -68,6 +71,10 @@ private fun VoiceAgentRoot() {
 
     LaunchedEffect(controller, tts) {
         controller.speechSink = tts
+    }
+
+    LaunchedEffect(tts, llmConfig.voicePreset) {
+        tts.setVoicePreset(llmConfig.voicePreset)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -101,6 +108,9 @@ private fun VoiceAgentRoot() {
 
     CallScreen(
         controller = controller,
+        llmConfig = llmConfig,
+        onSaveLlmConfig = { settingsStore.save(it) },
+        onPreviewVoice = { tts.previewVoice(it) },
         onMicClick = {
             withMicPermission {
                 if (ui.isDictating && !ui.isLiveMode) {

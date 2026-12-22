@@ -17,6 +17,9 @@ import android.speech.tts.UtteranceProgressListener
 import androidx.annotation.RequiresPermission
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import org.json.JSONArray
@@ -29,9 +32,126 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.sqrt
 
+enum class VoicePreset(
+    val displayName: String,
+    val genderLabel: String,
+    val isFemale: Boolean,
+    val pitch: Float,
+    val speechRate: Float,
+    val sampleLine: String
+) {
+    NOVA("Nova", "Female • Warm", true, 1.06f, 1.02f, "Hi Sandy, I'm Nova."),
+    ARIA("Aria", "Female • Bright", true, 1.18f, 1.06f, "Hi Sandy, I'm Aria."),
+    MEERA("Meera", "Female • Calm", true, 0.98f, 0.94f, "Hi Sandy, I'm Meera."),
+    ORION("Orion", "Male • Deep", false, 0.78f, 0.96f, "Hi Sandy, I'm Orion."),
+    ATLAS("Atlas", "Male • Crisp", false, 0.90f, 1.04f, "Hi Sandy, I'm Atlas."),
+    KAVIN("Kavin", "Male • Calm", false, 0.84f, 0.92f, "Hi Sandy, I'm Kavin.")
+}
+
+enum class LlmProvider(val displayName: String, val defaultBaseUrl: String, val defaultModel: String) {
+    GEMINI(
+        displayName = "Gemini",
+        defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/models",
+        defaultModel = "gemini-2.5-flash"
+    ),
+    OPENAI_COMPAT(
+        displayName = "OpenAI / Custom",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        defaultModel = "gpt-4o-mini"
+    )
+}
+
+data class LlmConfig(
+    val provider: LlmProvider = LlmProvider.GEMINI,
+    val apiKey: String = "",
+    val model: String = LlmProvider.GEMINI.defaultModel,
+    val baseUrl: String = LlmProvider.GEMINI.defaultBaseUrl,
+    val voicePreset: VoicePreset = VoicePreset.NOVA
+)
+
 /**
- * Streams live text deltas from a Gemini `streamGenerateContent?alt=sse` endpoint (or your own backend proxy).
- * Keep API keys out of source control — load them from `BuildConfig` / `local.properties` or use a backend proxy.
+ * Persists user-configured LLM credentials, endpoint settings, and voice preset locally in SharedPreferences
+ * so the installed APK can connect to Gemini or any OpenAI-compatible server without rebuilding.
+ */
+class LlmSettingsStore(
+    context: Context,
+    private val buildTimeGeminiKey: String = ""
+) {
+    private val prefs = context.applicationContext.getSharedPreferences("cli_voice_llm_settings", Context.MODE_PRIVATE)
+
+    private val _config = MutableStateFlow(load())
+    val config: StateFlow<LlmConfig> = _config.asStateFlow()
+
+    private fun load(): LlmConfig {
+        val providerName = prefs.getString("provider", LlmProvider.GEMINI.name) ?: LlmProvider.GEMINI.name
+        val provider = runCatching { LlmProvider.valueOf(providerName) }.getOrDefault(LlmProvider.GEMINI)
+        val savedKey = prefs.getString("api_key", "") ?: ""
+        val effectiveKey = savedKey.ifBlank { buildTimeGeminiKey }
+        val model = prefs.getString("model", provider.defaultModel)?.ifBlank { provider.defaultModel } ?: provider.defaultModel
+        val baseUrl = prefs.getString("base_url", provider.defaultBaseUrl)?.ifBlank { provider.defaultBaseUrl } ?: provider.defaultBaseUrl
+        val voiceName = prefs.getString("voice_preset", VoicePreset.NOVA.name) ?: VoicePreset.NOVA.name
+        val voicePreset = runCatching { VoicePreset.valueOf(voiceName) }.getOrDefault(VoicePreset.NOVA)
+        return LlmConfig(
+            provider = provider,
+            apiKey = effectiveKey,
+            model = model,
+            baseUrl = baseUrl,
+            voicePreset = voicePreset
+        )
+    }
+
+    fun save(next: LlmConfig) {
+        prefs.edit()
+            .putString("provider", next.provider.name)
+            .putString("api_key", next.apiKey.trim())
+            .putString("model", next.model.trim().ifBlank { next.provider.defaultModel })
+            .putString("base_url", next.baseUrl.trim().trimEnd('/').ifBlank { next.provider.defaultBaseUrl })
+            .putString("voice_preset", next.voicePreset.name)
+            .apply()
+        _config.value = load()
+    }
+}
+
+/**
+ * Dynamically routes prompts to Gemini SSE or OpenAI-compatible SSE based on [LlmSettingsStore].
+ */
+class ConfigurableModelGateway(
+    private val settings: LlmSettingsStore
+) : StreamingModelGateway {
+
+    override fun streamResponse(prompt: String): Flow<String> {
+        val cfg = settings.config.value
+        val isCustomLocal = cfg.provider == LlmProvider.OPENAI_COMPAT &&
+            cfg.baseUrl != LlmProvider.OPENAI_COMPAT.defaultBaseUrl
+
+        if (cfg.apiKey.isBlank() && !isCustomLocal) {
+            return flow {
+                val msg = "No API key set yet. Tap the Settings icon at the top-right to paste your Gemini or OpenAI-compatible key."
+                msg.split(" ").forEachIndexed { idx, w ->
+                    emit(if (idx == 0) w else " $w")
+                    delay(40)
+                }
+            }
+        }
+
+        return when (cfg.provider) {
+            LlmProvider.GEMINI -> GeminiSseModelGateway(
+                model = cfg.model,
+                apiKeyProvider = { settings.config.value.apiKey },
+                baseUrl = cfg.baseUrl
+            ).streamResponse(prompt)
+
+            LlmProvider.OPENAI_COMPAT -> OpenAiCompatSseModelGateway(
+                model = cfg.model,
+                apiKeyProvider = { settings.config.value.apiKey },
+                baseUrl = cfg.baseUrl
+            ).streamResponse(prompt)
+        }
+    }
+}
+
+/**
+ * Streams live text deltas from a Gemini `streamGenerateContent?alt=sse` endpoint.
  */
 class GeminiSseModelGateway(
     private val model: String = "gemini-2.5-flash",
@@ -40,7 +160,7 @@ class GeminiSseModelGateway(
 ) : StreamingModelGateway {
 
     override fun streamResponse(prompt: String): Flow<String> = flow {
-        val endpoint = "$baseUrl/$model:streamGenerateContent?alt=sse"
+        val endpoint = "${baseUrl.trimEnd('/')}/$model:streamGenerateContent?alt=sse"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 15_000
@@ -67,7 +187,7 @@ class GeminiSseModelGateway(
 
             if (conn.responseCode !in 200..299) {
                 val err = conn.errorStream?.bufferedReader()?.readText() ?: "HTTP ${conn.responseCode}"
-                throw IllegalStateException(err)
+                throw IllegalStateException("HTTP ${conn.responseCode}: $err")
             }
 
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
@@ -94,6 +214,70 @@ class GeminiSseModelGateway(
 }
 
 /**
+ * Streams live text deltas from any OpenAI-compatible `/chat/completions` SSE endpoint
+ * (OpenAI, OpenRouter, Groq, Together, Ollama, vLLM, etc.).
+ */
+class OpenAiCompatSseModelGateway(
+    private val model: String,
+    private val apiKeyProvider: () -> String,
+    private val baseUrl: String
+) : StreamingModelGateway {
+
+    override fun streamResponse(prompt: String): Flow<String> = flow {
+        val cleanBase = baseUrl.trimEnd('/')
+        val endpoint = if (cleanBase.endsWith("/chat/completions")) cleanBase else "$cleanBase/chat/completions"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            val key = apiKeyProvider()
+            if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
+        }
+
+        try {
+            val payload = JSONObject()
+                .put("model", model)
+                .put("stream", true)
+                .put(
+                    "messages",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("content", prompt)
+                    )
+                )
+
+            conn.outputStream.use { os ->
+                os.write(payload.toString().toByteArray(Charsets.UTF_8))
+            }
+
+            if (conn.responseCode !in 200..299) {
+                val err = conn.errorStream?.bufferedReader()?.readText() ?: "HTTP ${conn.responseCode}"
+                throw IllegalStateException("HTTP ${conn.responseCode}: $err")
+            }
+
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                while (currentCoroutineContext().isActive) {
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val jsonStr = line.removePrefix("data:").trim()
+                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+
+                    val root = JSONObject(jsonStr)
+                    val choices = root.optJSONArray("choices") ?: continue
+                    val delta = choices.optJSONObject(0)?.optJSONObject("delta")?.optString("content").orEmpty()
+                    if (delta.isNotEmpty()) emit(delta)
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }.flowOn(Dispatchers.IO)
+}
+
+/**
  * Clause-chunked streaming TTS: speaks immediately on the first punctuation boundary (`.` `!` `?` `\n` or `,`)
  * while the LLM is still streaming later tokens, eliminating end-of-turn synthesis pauses.
  */
@@ -106,11 +290,13 @@ class ClauseStreamingTts(
     private var ready = false
     private var lastQueuedId: String? = null
     private var streamEnded = false
+    private var activePreset: VoicePreset = VoicePreset.NOVA
 
     private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { status ->
         if (status == TextToSpeech.SUCCESS) {
             tts.language = Locale.getDefault()
             ready = true
+            applyPreset(activePreset)
         }
     }.apply {
         setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -127,6 +313,42 @@ class ClauseStreamingTts(
                 }
             }
         })
+    }
+
+    @Synchronized
+    fun setVoicePreset(preset: VoicePreset) {
+        activePreset = preset
+        if (ready) applyPreset(preset)
+    }
+
+    @Synchronized
+    fun previewVoice(preset: VoicePreset) {
+        stopNow()
+        setVoicePreset(preset)
+        if (!ready) return
+        val id = UUID.randomUUID().toString()
+        tts.speak(preset.sampleLine, TextToSpeech.QUEUE_FLUSH, null, id)
+    }
+
+    private fun applyPreset(preset: VoicePreset) {
+        tts.setPitch(preset.pitch)
+        tts.setSpeechRate(preset.speechRate)
+        runCatching {
+            val lang = Locale.getDefault().language
+            val localVoices = tts.voices
+                ?.filter { !it.isNetworkConnectionRequired && it.locale.language == lang }
+                ?.sortedBy { it.name }
+                .orEmpty()
+            if (localVoices.isNotEmpty()) {
+                val genderTag = if (preset.isFemale) "female" else "male"
+                val gendered = localVoices.filter { v ->
+                    v.name.contains(genderTag, ignoreCase = true) ||
+                        v.features.any { f -> f.contains(genderTag, ignoreCase = true) }
+                }
+                val pool = if (gendered.isNotEmpty()) gendered else localVoices
+                tts.voice = pool[preset.ordinal % pool.size]
+            }
+        }
     }
 
     @Synchronized
