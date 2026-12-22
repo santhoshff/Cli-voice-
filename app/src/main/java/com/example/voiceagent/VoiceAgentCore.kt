@@ -15,6 +15,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -25,13 +26,19 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -72,8 +79,16 @@ data class AgentUiState(
     val userTranscript: String = "",
     val streamedReply: String = "",
     val isStreaming: Boolean = false,
+    val isDictating: Boolean = false,
+    val isLiveMode: Boolean = false,
     val latestCard: CanvasCard? = null
 )
+
+interface VoiceSpeechSink {
+    fun onToken(token: String)
+    fun finishStream()
+    fun stopNow()
+}
 
 interface StreamingModelGateway {
     fun streamResponse(prompt: String): Flow<String>
@@ -98,7 +113,8 @@ class LocalDemoModelGateway : StreamingModelGateway {
 class ReactiveAgentController(
     private val scope: CoroutineScope,
     private val workerExecutor: AgentWorkerExecutor = DefaultAgentWorkerExecutor(),
-    private val modelGateway: StreamingModelGateway = LocalDemoModelGateway()
+    private val modelGateway: StreamingModelGateway = LocalDemoModelGateway(),
+    var speechSink: VoiceSpeechSink? = null
 ) {
     private val _events = MutableSharedFlow<AgentEvent>(
         replay = 0,
@@ -140,6 +156,36 @@ class ReactiveAgentController(
 
     fun interruptAndCancel() {
         emit(AgentEvent.BargeInInterrupt)
+    }
+
+    fun setDictating(active: Boolean) {
+        _uiState.update {
+            it.copy(
+                isDictating = active,
+                agentState = if (active) AgentState.LISTENING else if (it.agentState == AgentState.LISTENING) AgentState.IDLE else it.agentState,
+                statusLabel = if (active) "Listening" else if (it.agentState == AgentState.LISTENING) "Ready" else it.statusLabel,
+                orbLevel = if (active) it.orbLevel else 0f
+            )
+        }
+    }
+
+    fun setLiveMode(enabled: Boolean) {
+        if (!enabled) {
+            speechSink?.stopNow()
+            activeStreamId++
+            activeTaskId = null
+            activeStreamJob?.cancel()
+            activeWorkerJob?.cancel()
+        }
+        _uiState.update {
+            it.copy(
+                isLiveMode = enabled,
+                agentState = if (enabled) AgentState.LISTENING else AgentState.IDLE,
+                statusLabel = if (enabled) "Listening" else "Ready",
+                orbLevel = 0f,
+                isStreaming = false
+            )
+        }
     }
 
     private fun handleVoiceFrame(frame: AgentEvent.VoiceFrame) {
@@ -191,6 +237,7 @@ class ReactiveAgentController(
     private fun runSilentWorker(goal: String) {
         activeWorkerJob?.cancel()
         activeStreamJob?.cancel()
+        speechSink?.stopNow()
         activeStreamId++
 
         val taskId = UUID.randomUUID().toString()
@@ -258,6 +305,7 @@ class ReactiveAgentController(
     }
 
     private fun handleBargeIn() {
+        speechSink?.stopNow()
         activeStreamId++
         activeTaskId = null
         activeStreamJob?.cancel()
@@ -274,7 +322,9 @@ class ReactiveAgentController(
 
     private fun streamFromGateway(prompt: String) {
         activeStreamJob?.cancel()
+        speechSink?.stopNow()
         val streamId = ++activeStreamId
+        val speakAloud = _uiState.value.isLiveMode
         _uiState.update {
             it.copy(
                 agentState = AgentState.THINKING,
@@ -292,9 +342,11 @@ class ReactiveAgentController(
                     ensureActive()
                     val rms = 0.09f + 0.12f * kotlin.math.abs(kotlin.math.sin(idx * 0.85)).toFloat()
                     idx++
+                    if (speakAloud) speechSink?.onToken(token)
                     emit(AgentEvent.StreamToken(streamId = streamId, token = token, rms = rms))
                 }
                 ensureActive()
+                if (speakAloud) speechSink?.finishStream()
                 emit(AgentEvent.StreamFinished(streamId = streamId))
             } catch (_: CancellationException) {
                 // Aborted by barge-in
@@ -307,7 +359,9 @@ class ReactiveAgentController(
 
     private fun streamReply(fullText: String) {
         activeStreamJob?.cancel()
+        speechSink?.stopNow()
         val streamId = ++activeStreamId
+        val speakAloud = _uiState.value.isLiveMode
         _uiState.update {
             it.copy(
                 agentState = AgentState.SPEAKING,
@@ -323,10 +377,12 @@ class ReactiveAgentController(
                 ensureActive()
                 val token = if (idx == 0) word else " $word"
                 val rms = 0.09f + 0.12f * kotlin.math.abs(kotlin.math.sin(idx * 0.85)).toFloat()
+                if (speakAloud) speechSink?.onToken(token)
                 emit(AgentEvent.StreamToken(streamId = streamId, token = token, rms = rms))
                 delay(58)
             }
             ensureActive()
+            if (speakAloud) speechSink?.finishStream()
             emit(AgentEvent.StreamFinished(streamId = streamId))
         }
     }
@@ -455,7 +511,9 @@ fun AppLogoBadge(
 fun CallScreen(
     controller: ReactiveAgentController,
     modifier: Modifier = Modifier,
-    remoteLogoUrl: String? = null
+    remoteLogoUrl: String? = null,
+    onMicClick: () -> Unit = {},
+    onLiveToggle: () -> Unit = {}
 ) {
     val ui by controller.uiState.collectAsState()
     var draft by remember { mutableStateOf("") }
@@ -585,16 +643,16 @@ fun CallScreen(
                 }
             }
 
-            // Glassmorphic bottom bar
+            // Glassmorphic bottom bar with Mic + Live Voice Sparkle controls
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(28.dp))
+                    .clip(RoundedCornerShape(30.dp))
                     .background(glassFill)
-                    .border(1.dp, glassBorder, RoundedCornerShape(28.dp))
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .border(1.dp, glassBorder, RoundedCornerShape(30.dp))
+                    .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 TextField(
                     value = draft,
@@ -614,24 +672,158 @@ fun CallScreen(
                     )
                 )
 
-                if (ui.agentState == AgentState.THINKING || ui.agentState == AgentState.SPEAKING) {
+                if (draft.isNotBlank()) {
+                    TextButton(onClick = {
+                        controller.submitVoiceOrText(draft)
+                        draft = ""
+                    }) {
+                        Text("Send", color = Color.White)
+                    }
+                } else if (!ui.isLiveMode && (ui.agentState == AgentState.THINKING || ui.agentState == AgentState.SPEAKING)) {
                     TextButton(onClick = { controller.interruptAndCancel() }) {
                         Text("Stop", color = Color(0xFFFF6B6B))
                     }
-                } else {
-                    Button(
-                        onClick = {
-                            if (draft.isNotBlank()) {
-                                controller.submitVoiceOrText(draft)
-                                draft = ""
-                            }
-                        },
-                        shape = CircleShape
-                    ) {
-                        Text("Send")
-                    }
                 }
+
+                MicOutlineButton(
+                    active = ui.isDictating && !ui.isLiveMode,
+                    onClick = onMicClick
+                )
+
+                LiveVoiceSparkleButton(
+                    active = ui.isLiveMode,
+                    onClick = onLiveToggle
+                )
             }
         }
     }
 }
+
+@Composable
+fun MicOutlineButton(
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tint = if (active) Color(0xFF4D8AFF) else Color(0xFF9CA3AF)
+    Box(
+        modifier = modifier
+            .size(42.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.size(22.dp)) {
+            val strokePx = 1.9.dp.toPx()
+            val capW = size.width * 0.28f
+            val capH = size.height * 0.44f
+            val capLeft = (size.width - capW) / 2f
+            val capTop = size.height * 0.12f
+
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(capLeft, capTop),
+                size = Size(capW, capH),
+                cornerRadius = CornerRadius(capW / 2f, capW / 2f),
+                style = Stroke(width = strokePx)
+            )
+
+            val arcW = size.width * 0.56f
+            val arcLeft = (size.width - arcW) / 2f
+            val arcTop = size.height * 0.24f
+            drawArc(
+                color = tint,
+                startAngle = 0f,
+                sweepAngle = 180f,
+                useCenter = false,
+                topLeft = Offset(arcLeft, arcTop),
+                size = Size(arcW, size.height * 0.46f),
+                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+            )
+
+            val stemTop = arcTop + size.height * 0.46f
+            drawLine(
+                color = tint,
+                start = Offset(size.width / 2f, stemTop),
+                end = Offset(size.width / 2f, size.height * 0.88f),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+@Composable
+fun LiveVoiceSparkleButton(
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bgColor by animateColorAsState(
+        targetValue = if (active) Color(0xFF22D3EE) else Color.White,
+        animationSpec = tween(220),
+        label = "liveBtnBg"
+    )
+    val iconColor = Color(0xFF0B0D13)
+
+    Box(
+        modifier = modifier
+            .size(46.dp)
+            .clip(CircleShape)
+            .background(bgColor)
+            .then(
+                if (active) Modifier.border(2.dp, Color.White.copy(alpha = 0.8f), CircleShape)
+                else Modifier
+            )
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.size(24.dp)) {
+            val w = size.width
+            val h = size.height
+            val cx = w * 0.43f
+            val cy = h * 0.56f
+            val barStroke = 2.6.dp.toPx()
+
+            // Left medium bar
+            drawLine(
+                color = iconColor,
+                start = Offset(cx - w * 0.18f, cy - h * 0.14f),
+                end = Offset(cx - w * 0.18f, cy + h * 0.14f),
+                strokeWidth = barStroke,
+                cap = StrokeCap.Round
+            )
+            // Center tall bar
+            drawLine(
+                color = iconColor,
+                start = Offset(cx, cy - h * 0.24f),
+                end = Offset(cx, cy + h * 0.24f),
+                strokeWidth = barStroke,
+                cap = StrokeCap.Round
+            )
+            // Right short bar
+            drawLine(
+                color = iconColor,
+                start = Offset(cx + w * 0.18f, cy - h * 0.08f),
+                end = Offset(cx + w * 0.18f, cy + h * 0.08f),
+                strokeWidth = barStroke,
+                cap = StrokeCap.Round
+            )
+
+            // 4-point sparkle star in top-right
+            val sx = w * 0.76f
+            val sy = h * 0.24f
+            val sr = w * 0.20f
+            val star = Path().apply {
+                moveTo(sx, sy - sr)
+                quadraticTo(sx, sy, sx + sr, sy)
+                quadraticTo(sx, sy, sx, sy + sr)
+                quadraticTo(sx, sy, sx - sr, sy)
+                quadraticTo(sx, sy, sx, sy - sr)
+                close()
+            }
+            drawPath(path = star, color = iconColor)
+        }
+    }
+}
+

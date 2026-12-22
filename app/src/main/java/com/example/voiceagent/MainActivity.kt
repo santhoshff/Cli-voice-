@@ -1,7 +1,6 @@
 package com.example.voiceagent
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -27,7 +26,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@SuppressLint("MissingPermission")
 @Composable
 private fun VoiceAgentRoot() {
     val context = LocalContext.current
@@ -42,26 +40,87 @@ private fun VoiceAgentRoot() {
         ReactiveAgentController(scope = scope, modelGateway = gateway)
     }
 
-    val micMeter = remember(controller, scope) { MicRmsMeter(controller, scope) }
+    val ui by controller.uiState.collectAsState()
+    var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val bridgeHolder = remember { arrayOfNulls<AndroidSpeechRecognizerBridge>(1) }
+
+    val tts = remember(context) {
+        ClauseStreamingTts(context) {
+            if (controller.uiState.value.isLiveMode) {
+                bridgeHolder[0]?.startListening()
+            }
+        }
+    }
+
+    val speechBridge = remember(context, controller) {
+        AndroidSpeechRecognizerBridge(
+            context = context,
+            controller = controller,
+            onListeningEnded = { hadResult ->
+                if (!hadResult && controller.uiState.value.isLiveMode &&
+                    controller.uiState.value.agentState == AgentState.IDLE
+                ) {
+                    bridgeHolder[0]?.startListening()
+                }
+            }
+        ).also { bridgeHolder[0] = it }
+    }
+
+    LaunchedEffect(controller, tts) {
+        controller.speechSink = tts
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) micMeter.start()
+        if (granted) {
+            pendingAction?.invoke()
+        }
+        pendingAction = null
     }
 
-    DisposableEffect(Unit) {
-        val hasMic = ContextCompat.checkSelfPermission(
+    fun withMicPermission(action: () -> Unit) {
+        val granted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        if (hasMic) {
-            micMeter.start()
+        if (granted) {
+            action()
         } else {
+            pendingAction = action
             permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
-        onDispose { micMeter.stop() }
     }
 
-    CallScreen(controller = controller)
+    DisposableEffect(Unit) {
+        onDispose {
+            speechBridge.destroy()
+            tts.shutdown()
+        }
+    }
+
+    CallScreen(
+        controller = controller,
+        onMicClick = {
+            withMicPermission {
+                if (ui.isDictating && !ui.isLiveMode) {
+                    speechBridge.stopListening()
+                } else {
+                    controller.setLiveMode(false)
+                    speechBridge.startListening()
+                }
+            }
+        },
+        onLiveToggle = {
+            if (ui.isLiveMode) {
+                speechBridge.stopListening()
+                controller.setLiveMode(false)
+            } else {
+                withMicPermission {
+                    controller.setLiveMode(true)
+                    speechBridge.startListening()
+                }
+            }
+        }
+    )
 }
