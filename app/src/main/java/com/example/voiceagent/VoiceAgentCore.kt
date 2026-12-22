@@ -84,6 +84,11 @@ data class AgentUiState(
     val latestCard: CanvasCard? = null
 )
 
+data class ChatTurn(
+    val role: String, // "user" or "model"
+    val text: String
+)
+
 interface VoiceSpeechSink {
     fun onToken(token: String)
     fun finishStream()
@@ -91,30 +96,31 @@ interface VoiceSpeechSink {
 }
 
 interface StreamingModelGateway {
-    fun streamResponse(prompt: String): Flow<String>
+    fun streamResponse(prompt: String, history: List<ChatTurn> = emptyList()): Flow<String>
 }
 
 class LocalDemoModelGateway : StreamingModelGateway {
-    override fun streamResponse(prompt: String): Flow<String> = flow {
-        val text = "I heard you — connect GeminiSseModelGateway in LiveModelBridge.kt to stream live model tokens here."
+    override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> = flow {
+        val text = "Tap the app logo at the top-left to connect your API key."
         text.split(" ").forEachIndexed { idx, word ->
             emit(if (idx == 0) word else " $word")
-            delay(55)
+            delay(45)
         }
     }
 }
 
 /**
  * Streamlined dual-loop controller:
- *  - Background workers execute silently during [AgentState.THINKING] (no internal logs exposed to UI).
- *  - Transitions straight from THINKING into [AgentState.SPEAKING] with live token-by-token text streaming.
- *  - Epoch guards (`activeStreamId`, `activeTaskId`) ensure stale queued events never overwrite a barge-in.
+ *  - Routes every prompt to the live LLM with conversation history (no fake stub overrides).
+ *  - Prevents mic-noise self-interruption and deduplicates repeated OEM SpeechRecognizer callbacks.
+ *  - Coordinates TTS playback completion so Live Mode waits cleanly before re-opening the mic.
  */
 class ReactiveAgentController(
     private val scope: CoroutineScope,
     private val workerExecutor: AgentWorkerExecutor = DefaultAgentWorkerExecutor(),
     private val modelGateway: StreamingModelGateway = LocalDemoModelGateway(),
-    var speechSink: VoiceSpeechSink? = null
+    var speechSink: VoiceSpeechSink? = null,
+    var deviceActionHandler: ((String) -> String?)? = null
 ) {
     private val _events = MutableSharedFlow<AgentEvent>(
         replay = 0,
@@ -125,10 +131,14 @@ class ReactiveAgentController(
     private val _uiState = MutableStateFlow(AgentUiState())
     val uiState: StateFlow<AgentUiState> = _uiState.asStateFlow()
 
+    private val conversationHistory = ArrayDeque<ChatTurn>()
     private var activeWorkerJob: Job? = null
     private var activeStreamJob: Job? = null
     private var activeStreamId: Long = 0L
     private var activeTaskId: String? = null
+    private var lastUtteranceText: String = ""
+    private var lastUtteranceMs: Long = 0L
+    private var awaitingSpeechPlayback: Boolean = false
 
     init {
         scope.launch {
@@ -158,12 +168,36 @@ class ReactiveAgentController(
         emit(AgentEvent.BargeInInterrupt)
     }
 
+    fun onSpeechPlaybackFinished() {
+        awaitingSpeechPlayback = false
+        _uiState.update { state ->
+            if (state.agentState == AgentState.SPEAKING && !state.isStreaming) {
+                state.copy(
+                    agentState = if (state.isLiveMode) AgentState.LISTENING else AgentState.IDLE,
+                    statusLabel = if (state.isLiveMode) "Listening" else "Ready",
+                    orbLevel = 0f
+                )
+            } else {
+                state
+            }
+        }
+    }
+
     fun setDictating(active: Boolean) {
         _uiState.update {
+            val keepSpeaking = it.agentState == AgentState.SPEAKING || it.agentState == AgentState.THINKING
             it.copy(
                 isDictating = active,
-                agentState = if (active) AgentState.LISTENING else if (it.agentState == AgentState.LISTENING) AgentState.IDLE else it.agentState,
-                statusLabel = if (active) "Listening" else if (it.agentState == AgentState.LISTENING) "Ready" else it.statusLabel,
+                agentState = when {
+                    active && !keepSpeaking -> AgentState.LISTENING
+                    !active && it.agentState == AgentState.LISTENING -> AgentState.IDLE
+                    else -> it.agentState
+                },
+                statusLabel = when {
+                    active && !keepSpeaking -> "Listening"
+                    !active && it.agentState == AgentState.LISTENING -> "Ready"
+                    else -> it.statusLabel
+                },
                 orbLevel = if (active) it.orbLevel else 0f
             )
         }
@@ -171,6 +205,7 @@ class ReactiveAgentController(
 
     fun setLiveMode(enabled: Boolean) {
         if (!enabled) {
+            awaitingSpeechPlayback = false
             speechSink?.stopNow()
             activeStreamId++
             activeTaskId = null
@@ -190,17 +225,10 @@ class ReactiveAgentController(
 
     private fun handleVoiceFrame(frame: AgentEvent.VoiceFrame) {
         val current = _uiState.value
-        if (frame.isSpeaking && current.agentState == AgentState.SPEAKING) {
-            handleBargeIn()
-            return
-        }
-        if (frame.isSpeaking || current.agentState == AgentState.LISTENING) {
+        // Only drive listening visuals while actually listening; never barge-in from speaker noise
+        if (current.agentState == AgentState.LISTENING && current.isDictating) {
             _uiState.update {
-                it.copy(
-                    agentState = AgentState.LISTENING,
-                    statusLabel = "Listening",
-                    orbLevel = frame.rms.coerceIn(0f, 0.25f)
-                )
+                it.copy(orbLevel = frame.rms.coerceIn(0f, 0.25f))
             }
         }
     }
@@ -213,6 +241,14 @@ class ReactiveAgentController(
         val text = event.transcript.trim()
         if (text.isEmpty()) return
 
+        // De-duplicate identical SpeechRecognizer callbacks fired within 1.8s
+        val now = System.currentTimeMillis()
+        if (text.equals(lastUtteranceText, ignoreCase = true) && (now - lastUtteranceMs) < 1800L) {
+            return
+        }
+        lastUtteranceText = text
+        lastUtteranceMs = now
+
         if (text.equals("stop", ignoreCase = true) || text.equals("cancel", ignoreCase = true)) {
             handleBargeIn()
             streamReply("Stopped.")
@@ -221,48 +257,30 @@ class ReactiveAgentController(
 
         _uiState.update {
             it.copy(
+                isDictating = false,
                 userTranscript = text,
                 streamedReply = "",
                 latestCard = null
             )
         }
 
-        if (requiresBackgroundTools(text)) {
-            runSilentWorker(goal = text)
-        } else {
-            streamFromGateway(prompt = text)
+        // Check local device action (e.g. "open Instagram") before hitting LLM
+        val actionReply = deviceActionHandler?.invoke(text)
+        if (actionReply != null) {
+            recordTurn("user", text)
+            recordTurn("model", actionReply)
+            streamReply(actionReply)
+            return
         }
+
+        streamFromGateway(prompt = text)
     }
 
-    private fun runSilentWorker(goal: String) {
-        activeWorkerJob?.cancel()
-        activeStreamJob?.cancel()
-        speechSink?.stopNow()
-        activeStreamId++
-
-        val taskId = UUID.randomUUID().toString()
-        activeTaskId = taskId
-
-        // Only expose clean Thinking state; worker internals stay hidden
-        _uiState.update {
-            it.copy(
-                agentState = AgentState.THINKING,
-                statusLabel = "Thinking",
-                orbLevel = 0.03f,
-                isStreaming = false
-            )
-        }
-
-        activeWorkerJob = scope.launch(Dispatchers.IO) {
-            try {
-                val result = workerExecutor.execute(goal = goal)
-                ensureActive()
-                emit(AgentEvent.WorkerCompleted(taskId, result.spokenSummary, result.artifact))
-            } catch (_: CancellationException) {
-                // Cleanly aborted on barge-in
-            } catch (t: Throwable) {
-                emit(AgentEvent.WorkerFailed(taskId, t.message ?: "Something went wrong."))
-            }
+    private fun recordTurn(role: String, text: String) {
+        if (text.isBlank()) return
+        conversationHistory.addLast(ChatTurn(role, text))
+        while (conversationHistory.size > 10) {
+            conversationHistory.removeFirst()
         }
     }
 
@@ -276,7 +294,7 @@ class ReactiveAgentController(
     private fun handleWorkerFailed(event: AgentEvent.WorkerFailed) {
         if (event.taskId != activeTaskId) return
         activeTaskId = null
-        streamReply("I ran into a problem: ${event.reason}")
+        streamReply("Sorry, something went wrong: ${event.reason}")
     }
 
     private fun handleStreamToken(event: AgentEvent.StreamToken) {
@@ -294,17 +312,25 @@ class ReactiveAgentController(
 
     private fun handleStreamFinished(event: AgentEvent.StreamFinished) {
         if (event.streamId != activeStreamId) return
-        _uiState.update {
-            it.copy(
-                agentState = AgentState.IDLE,
-                statusLabel = "Ready",
-                orbLevel = 0f,
-                isStreaming = false
-            )
+        _uiState.update { state ->
+            if (awaitingSpeechPlayback) {
+                state.copy(
+                    isStreaming = false,
+                    statusLabel = "Speaking"
+                )
+            } else {
+                state.copy(
+                    agentState = AgentState.IDLE,
+                    statusLabel = "Ready",
+                    orbLevel = 0f,
+                    isStreaming = false
+                )
+            }
         }
     }
 
     private fun handleBargeIn() {
+        awaitingSpeechPlayback = false
         speechSink?.stopNow()
         activeStreamId++
         activeTaskId = null
@@ -312,8 +338,8 @@ class ReactiveAgentController(
         activeWorkerJob?.cancel()
         _uiState.update {
             it.copy(
-                agentState = AgentState.LISTENING,
-                statusLabel = "Listening",
+                agentState = if (it.isLiveMode) AgentState.LISTENING else AgentState.IDLE,
+                statusLabel = if (it.isLiveMode) "Listening" else "Ready",
                 orbLevel = 0f,
                 isStreaming = false
             )
@@ -325,6 +351,9 @@ class ReactiveAgentController(
         speechSink?.stopNow()
         val streamId = ++activeStreamId
         val speakAloud = _uiState.value.isLiveMode
+        awaitingSpeechPlayback = speakAloud
+        val historySnapshot = conversationHistory.toList()
+
         _uiState.update {
             it.copy(
                 agentState = AgentState.THINKING,
@@ -336,21 +365,29 @@ class ReactiveAgentController(
         }
 
         activeStreamJob = scope.launch(Dispatchers.IO) {
+            val replyBuilder = StringBuilder()
             try {
                 var idx = 0
-                modelGateway.streamResponse(prompt).collect { token ->
+                modelGateway.streamResponse(prompt, historySnapshot).collect { token ->
                     ensureActive()
+                    replyBuilder.append(token)
                     val rms = 0.09f + 0.12f * kotlin.math.abs(kotlin.math.sin(idx * 0.85)).toFloat()
                     idx++
                     if (speakAloud) speechSink?.onToken(token)
                     emit(AgentEvent.StreamToken(streamId = streamId, token = token, rms = rms))
                 }
                 ensureActive()
+                val fullReply = replyBuilder.toString().trim()
+                if (fullReply.isNotEmpty()) {
+                    recordTurn("user", prompt)
+                    recordTurn("model", fullReply)
+                }
                 if (speakAloud) speechSink?.finishStream()
                 emit(AgentEvent.StreamFinished(streamId = streamId))
             } catch (_: CancellationException) {
-                // Aborted by barge-in
+                awaitingSpeechPlayback = false
             } catch (t: Throwable) {
+                awaitingSpeechPlayback = false
                 emit(AgentEvent.StreamToken(streamId, "Connection error: ${t.message ?: "unknown"}", 0.05f))
                 emit(AgentEvent.StreamFinished(streamId))
             }
@@ -362,6 +399,7 @@ class ReactiveAgentController(
         speechSink?.stopNow()
         val streamId = ++activeStreamId
         val speakAloud = _uiState.value.isLiveMode
+        awaitingSpeechPlayback = speakAloud
         _uiState.update {
             it.copy(
                 agentState = AgentState.SPEAKING,
@@ -379,18 +417,12 @@ class ReactiveAgentController(
                 val rms = 0.09f + 0.12f * kotlin.math.abs(kotlin.math.sin(idx * 0.85)).toFloat()
                 if (speakAloud) speechSink?.onToken(token)
                 emit(AgentEvent.StreamToken(streamId = streamId, token = token, rms = rms))
-                delay(58)
+                delay(45)
             }
             ensureActive()
             if (speakAloud) speechSink?.finishStream()
             emit(AgentEvent.StreamFinished(streamId = streamId))
         }
-    }
-
-    private fun requiresBackgroundTools(text: String): Boolean {
-        val lower = text.lowercase()
-        return listOf("search", "research", "file", "edit", "read", "write", "analyze", "patch", "build")
-            .any { it in lower }
     }
 }
 

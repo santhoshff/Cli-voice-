@@ -3,6 +3,7 @@ package com.example.voiceagent
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -14,6 +15,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import androidx.annotation.RequiresPermission
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
@@ -32,6 +34,11 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.sqrt
 
+private const val VOICE_SYSTEM_PROMPT =
+    "You are a warm, natural voice assistant on Android. " +
+        "Reply in plain spoken sentences with NO markdown, no asterisks, no bullet points, and no emojis. " +
+        "Keep answers concise (1 to 3 sentences unless asked for detail) and reply in the user's language (English or Tamil)."
+
 enum class VoicePreset(
     val displayName: String,
     val genderLabel: String,
@@ -40,12 +47,12 @@ enum class VoicePreset(
     val speechRate: Float,
     val sampleLine: String
 ) {
-    NOVA("Nova", "Female • Warm", true, 1.06f, 1.02f, "Hi Sandy, I'm Nova."),
-    ARIA("Aria", "Female • Bright", true, 1.18f, 1.06f, "Hi Sandy, I'm Aria."),
-    MEERA("Meera", "Female • Calm", true, 0.98f, 0.94f, "Hi Sandy, I'm Meera."),
-    ORION("Orion", "Male • Deep", false, 0.78f, 0.96f, "Hi Sandy, I'm Orion."),
-    ATLAS("Atlas", "Male • Crisp", false, 0.90f, 1.04f, "Hi Sandy, I'm Atlas."),
-    KAVIN("Kavin", "Male • Calm", false, 0.84f, 0.92f, "Hi Sandy, I'm Kavin.")
+    NOVA("Nova", "Female • Warm", true, 1.03f, 1.00f, "Hi Sandy, I'm Nova."),
+    ARIA("Aria", "Female • Bright", true, 1.08f, 1.03f, "Hi Sandy, I'm Aria."),
+    MEERA("Meera", "Female • Calm", true, 1.00f, 0.96f, "Hi Sandy, I'm Meera."),
+    ORION("Orion", "Male • Deep", false, 0.92f, 0.97f, "Hi Sandy, I'm Orion."),
+    ATLAS("Atlas", "Male • Crisp", false, 0.97f, 1.02f, "Hi Sandy, I'm Atlas."),
+    KAVIN("Kavin", "Male • Calm", false, 0.94f, 0.95f, "Hi Sandy, I'm Kavin.")
 }
 
 enum class LlmProvider(val displayName: String, val defaultBaseUrl: String, val defaultModel: String) {
@@ -124,7 +131,7 @@ class ConfigurableModelGateway(
     private val settings: LlmSettingsStore
 ) : StreamingModelGateway {
 
-    override fun streamResponse(prompt: String): Flow<String> {
+    override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> {
         val cfg = settings.config.value
         val isCustomLocal = cfg.provider == LlmProvider.OPENAI_COMPAT &&
             cfg.baseUrl != LlmProvider.OPENAI_COMPAT.defaultBaseUrl
@@ -144,13 +151,13 @@ class ConfigurableModelGateway(
                 model = cfg.model,
                 apiKeyProvider = { settings.config.value.apiKey },
                 baseUrl = cfg.baseUrl
-            ).streamResponse(prompt)
+            ).streamResponse(prompt, history)
 
             LlmProvider.OPENAI_COMPAT -> OpenAiCompatSseModelGateway(
                 model = cfg.model,
                 apiKeyProvider = { settings.config.value.apiKey },
                 baseUrl = cfg.baseUrl
-            ).streamResponse(prompt)
+            ).streamResponse(prompt, history)
         }
     }
 }
@@ -164,7 +171,7 @@ private fun extractApiErrorMessage(statusCode: Int, rawBody: String?): String {
 }
 
 /**
- * Streams live text deltas from a Gemini `streamGenerateContent?alt=sse` endpoint.
+ * Streams live text deltas from a Gemini `streamGenerateContent?alt=sse` endpoint with system prompt + history.
  */
 class GeminiSseModelGateway(
     private val model: String = "gemini-3.5-flash-lite",
@@ -172,7 +179,7 @@ class GeminiSseModelGateway(
     private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models"
 ) : StreamingModelGateway {
 
-    override fun streamResponse(prompt: String): Flow<String> = flow {
+    override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> = flow {
         val endpoint = "${baseUrl.trimEnd('/')}/$model:streamGenerateContent?alt=sse"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -184,15 +191,26 @@ class GeminiSseModelGateway(
         }
 
         try {
-            val payload = JSONObject().put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", prompt))
-                    )
+            val contents = JSONArray()
+            history.forEach { turn ->
+                contents.put(
+                    JSONObject()
+                        .put("role", if (turn.role == "model") "model" else "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", turn.text)))
                 )
+            }
+            contents.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
             )
+
+            val payload = JSONObject()
+                .put(
+                    "systemInstruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", VOICE_SYSTEM_PROMPT)))
+                )
+                .put("contents", contents)
 
             conn.outputStream.use { os ->
                 os.write(payload.toString().toByteArray(Charsets.UTF_8))
@@ -227,8 +245,7 @@ class GeminiSseModelGateway(
 }
 
 /**
- * Streams live text deltas from any OpenAI-compatible `/chat/completions` SSE endpoint
- * (OpenAI, OpenRouter, Groq, Together, Ollama, vLLM, etc.).
+ * Streams live text deltas from any OpenAI-compatible `/chat/completions` SSE endpoint.
  */
 class OpenAiCompatSseModelGateway(
     private val model: String,
@@ -236,7 +253,7 @@ class OpenAiCompatSseModelGateway(
     private val baseUrl: String
 ) : StreamingModelGateway {
 
-    override fun streamResponse(prompt: String): Flow<String> = flow {
+    override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> = flow {
         val cleanBase = baseUrl.trimEnd('/')
         val endpoint = if (cleanBase.endsWith("/chat/completions")) cleanBase else "$cleanBase/chat/completions"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -250,25 +267,29 @@ class OpenAiCompatSseModelGateway(
         }
 
         try {
+            val messages = JSONArray()
+            messages.put(JSONObject().put("role", "system").put("content", VOICE_SYSTEM_PROMPT))
+            history.forEach { turn ->
+                messages.put(
+                    JSONObject()
+                        .put("role", if (turn.role == "model") "assistant" else "user")
+                        .put("content", turn.text)
+                )
+            }
+            messages.put(JSONObject().put("role", "user").put("content", prompt))
+
             val payload = JSONObject()
                 .put("model", model)
                 .put("stream", true)
-                .put(
-                    "messages",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("role", "user")
-                            .put("content", prompt)
-                    )
-                )
+                .put("messages", messages)
 
             conn.outputStream.use { os ->
                 os.write(payload.toString().toByteArray(Charsets.UTF_8))
             }
 
             if (conn.responseCode !in 200..299) {
-                val err = conn.errorStream?.bufferedReader()?.readText() ?: "HTTP ${conn.responseCode}"
-                throw IllegalStateException("HTTP ${conn.responseCode}: $err")
+                val err = conn.errorStream?.bufferedReader()?.readText()
+                throw IllegalStateException(extractApiErrorMessage(conn.responseCode, err))
             }
 
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
@@ -291,8 +312,8 @@ class OpenAiCompatSseModelGateway(
 }
 
 /**
- * Clause-chunked streaming TTS: speaks immediately on the first punctuation boundary (`.` `!` `?` `\n` or `,`)
- * while the LLM is still streaming later tokens, eliminating end-of-turn synthesis pauses.
+ * Sentence-chunked natural TTS: strips markdown symbols, prefers high-quality neural voices,
+ * and speaks full sentences smoothly instead of choppy comma fragments.
  */
 class ClauseStreamingTts(
     context: Context,
@@ -348,17 +369,21 @@ class ClauseStreamingTts(
         tts.setSpeechRate(preset.speechRate)
         runCatching {
             val lang = Locale.getDefault().language
-            val localVoices = tts.voices
-                ?.filter { !it.isNetworkConnectionRequired && it.locale.language == lang }
-                ?.sortedBy { it.name }
+            val voices = tts.voices
+                ?.filter { it.locale.language == lang || it.locale.language == "en" }
+                ?.sortedWith(
+                    compareByDescending<Voice> { it.quality }
+                        .thenBy { it.isNetworkConnectionRequired }
+                        .thenBy { it.name }
+                )
                 .orEmpty()
-            if (localVoices.isNotEmpty()) {
+            if (voices.isNotEmpty()) {
                 val genderTag = if (preset.isFemale) "female" else "male"
-                val gendered = localVoices.filter { v ->
+                val gendered = voices.filter { v ->
                     v.name.contains(genderTag, ignoreCase = true) ||
                         v.features.any { f -> f.contains(genderTag, ignoreCase = true) }
                 }
-                val pool = if (gendered.isNotEmpty()) gendered else localVoices
+                val pool = if (gendered.isNotEmpty()) gendered else voices
                 tts.voice = pool[preset.ordinal % pool.size]
             }
         }
@@ -369,18 +394,18 @@ class ClauseStreamingTts(
         streamEnded = false
         buffer.append(token)
         val text = buffer.toString()
-        val splitIdx = findClauseBoundary(text)
+        val splitIdx = findSentenceBoundary(text)
         if (splitIdx >= 0) {
-            val clause = text.substring(0, splitIdx + 1).trim()
+            val sentence = cleanForSpeech(text.substring(0, splitIdx + 1))
             buffer.delete(0, splitIdx + 1)
-            if (clause.isNotEmpty()) speakClause(clause)
+            if (sentence.isNotEmpty()) speakClause(sentence)
         }
     }
 
     @Synchronized
     override fun finishStream() {
         streamEnded = true
-        val remaining = buffer.toString().trim()
+        val remaining = cleanForSpeech(buffer.toString())
         buffer.clear()
         if (remaining.isNotEmpty()) {
             speakClause(remaining)
@@ -409,39 +434,51 @@ class ClauseStreamingTts(
         tts.speak(clause, TextToSpeech.QUEUE_ADD, null, id)
     }
 
-    private fun findClauseBoundary(text: String): Int {
+    private fun findSentenceBoundary(text: String): Int {
         for (i in text.indices) {
             val ch = text[i]
-            if (ch == '.' || ch == '!' || ch == '?' || ch == '\n') return i
-            if (ch == ',' && i >= 24) return i
+            if (ch == '.' || ch == '!' || ch == '?' || ch == '\n') {
+                // Only split at period if followed by space/end or enough text (avoid splitting "e.g." / numbers)
+                if (ch != '.' || i == text.lastIndex || text[i + 1].isWhitespace()) {
+                    return i
+                }
+            }
         }
-        return if (text.length >= 90) text.lastIndexOf(' ') else -1
+        return if (text.length >= 160) text.lastIndexOf(' ') else -1
     }
+
+    private fun cleanForSpeech(raw: String): String =
+        raw.replace(Regex("[*_`#~]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
 }
 
 /**
- * Streaming Android [SpeechRecognizer] bridge feeding live RMS + partial transcripts into [ReactiveAgentController].
+ * Streaming Android [SpeechRecognizer] bridge with single-result session guard and noise gate
+ * so OEM ROMs (Xiaomi/MIUI/HyperOS) never fire duplicate turns or tight retry loops.
  */
 class AndroidSpeechRecognizerBridge(
     private val context: Context,
     private val controller: ReactiveAgentController,
-    private val onListeningEnded: (hadResult: Boolean) -> Unit
+    private val onListeningEnded: (hadResult: Boolean, errorCode: Int?) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var active = false
+    private var sessionDelivered = false
 
     fun startListening() {
         mainHandler.post {
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
                 controller.setDictating(false)
-                onListeningEnded(false)
+                onListeningEnded(false, SpeechRecognizer.ERROR_CLIENT)
                 return@post
             }
             stopInternal()
             val sr = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
             recognizer = sr
             active = true
+            sessionDelivered = false
             controller.setDictating(true)
 
             sr.setRecognitionListener(object : RecognitionListener {
@@ -450,16 +487,18 @@ class AndroidSpeechRecognizerBridge(
                 override fun onBufferReceived(buffer: ByteArray?) {}
 
                 override fun onRmsChanged(rmsdB: Float) {
-                    val norm = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f) * 0.25f
+                    if (!active || sessionDelivered) return
+                    val gated = ((rmsdB - 1.5f) / 10.5f).coerceIn(0f, 1f) * 0.25f
                     controller.emit(
                         AgentEvent.VoiceFrame(
-                            isSpeaking = norm > 0.03f,
-                            rms = norm
+                            isSpeaking = gated > 0.04f,
+                            rms = gated
                         )
                     )
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
+                    if (!active || sessionDelivered) return
                     val text = partialResults
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
@@ -470,24 +509,26 @@ class AndroidSpeechRecognizerBridge(
                 }
 
                 override fun onResults(results: Bundle?) {
+                    if (sessionDelivered) return
+                    sessionDelivered = true
                     val text = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
                         .orEmpty()
-                    active = false
-                    controller.setDictating(false)
+                    stopInternal()
                     if (text.isNotBlank()) {
                         controller.submitVoiceOrText(text)
-                        onListeningEnded(true)
+                        onListeningEnded(true, null)
                     } else {
-                        onListeningEnded(false)
+                        onListeningEnded(false, SpeechRecognizer.ERROR_NO_MATCH)
                     }
                 }
 
                 override fun onError(error: Int) {
-                    active = false
-                    controller.setDictating(false)
-                    onListeningEnded(false)
+                    if (sessionDelivered) return
+                    sessionDelivered = true
+                    stopInternal()
+                    onListeningEnded(false, error)
                 }
 
                 override fun onEndOfSpeech() {}
@@ -516,13 +557,46 @@ class AndroidSpeechRecognizerBridge(
     }
 
     private fun stopInternal() {
-        if (active) {
-            runCatching { recognizer?.cancel() }
-        }
+        active = false
+        runCatching { recognizer?.cancel() }
         runCatching { recognizer?.destroy() }
         recognizer = null
-        active = false
         controller.setDictating(false)
+    }
+}
+
+/**
+ * Resolves spoken app-launch requests like "open Instagram" or "open YouTube" against installed launcher apps.
+ */
+object AndroidAppLauncher {
+    fun tryHandleOpenCommand(context: Context, utterance: String): String? {
+        val trimmed = utterance.trim()
+        val match = Regex("^(?:please\\s+)?open\\s+(?:the\\s+)?(.+?)(?:\\s+app)?[.!?]*$", RegexOption.IGNORE_CASE)
+            .find(trimmed) ?: return null
+        val target = match.groupValues[1].trim().lowercase()
+        if (target.isEmpty()) return null
+
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = runCatching {
+            pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL)
+        }.getOrDefault(emptyList())
+
+        val matched = apps.firstOrNull { info ->
+            val label = info.loadLabel(pm).toString().lowercase()
+            label == target || label.contains(target) || info.activityInfo.packageName.lowercase().contains(target)
+        } ?: return null
+
+        val pkg = matched.activityInfo.packageName
+        val launchIntent = pm.getLaunchIntentForPackage(pkg)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } ?: return null
+
+        return runCatching {
+            context.startActivity(launchIntent)
+            val appName = matched.loadLabel(pm).toString()
+            "Opening $appName."
+        }.getOrNull()
     }
 }
 
