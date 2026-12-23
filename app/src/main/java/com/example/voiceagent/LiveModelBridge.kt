@@ -316,12 +316,19 @@ class ClauseStreamingTts(
     private var streamEnded = false
     private var activePreset: VoicePreset = VoicePreset.NOVA
     private var spokenFirstClause = false
+    private var pendingPreview: VoicePreset? = null
 
     private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { status ->
         if (status == TextToSpeech.SUCCESS) {
-            tts.language = Locale.getDefault()
-            ready = true
-            applyPreset(activePreset)
+            mainHandler.post {
+                ready = true
+                runCatching { tts.language = Locale.getDefault() }
+                applyPreset(activePreset)
+                pendingPreview?.let { preview ->
+                    pendingPreview = null
+                    previewVoice(preview)
+                }
+            }
         }
     }.apply {
         setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -350,7 +357,10 @@ class ClauseStreamingTts(
     fun previewVoice(preset: VoicePreset) {
         stopNow()
         setVoicePreset(preset)
-        if (!ready) return
+        if (!ready) {
+            pendingPreview = preset
+            return
+        }
         val id = UUID.randomUUID().toString()
         tts.speak(preset.sampleLine, TextToSpeech.QUEUE_FLUSH, null, id)
     }

@@ -207,10 +207,61 @@ private fun VoiceAgentRoot() {
         }
     }
 
+    fun startGeminiLiveSession(cfg: LlmConfig) {
+        speechBridge.stopListening()
+        tts.stopNow()
+        stopGeminiLive()
+        liveResetTurn.set(true)
+        controller.setLiveMode(true)
+        val session = GeminiLiveSession(
+            context = context,
+            scope = scope,
+            apiKey = cfg.apiKey,
+            voicePreset = cfg.voicePreset,
+            preferredLiveModel = ModelDiscoveryService.cachedLiveModel(
+                apiKey = cfg.apiKey,
+                baseUrl = cfg.baseUrl
+            ).orEmpty(),
+            baseRestUrl = cfg.baseUrl,
+            onState = { state, label, level ->
+                controller.applyLiveState(state, label, level)
+            },
+            onUserTranscript = { chunk ->
+                controller.setLiveUserTranscript(
+                    chunk = chunk,
+                    resetTurn = liveResetTurn.getAndSet(false)
+                )
+            },
+            onAssistantDelta = { delta, turnComplete ->
+                controller.appendLiveAssistantText(delta, turnComplete)
+            },
+            onTurnFinished = {
+                liveResetTurn.set(true)
+            },
+            onOpenAppTool = { appName ->
+                AndroidAppLauncher.tryHandleOpenCommand(context, "open $appName")
+                    ?: "App $appName not found on device"
+            },
+            onError = { message ->
+                scope.launch(Dispatchers.Main.immediate) {
+                    stopGeminiLive()
+                    controller.reportLiveError(message)
+                }
+            }
+        )
+        liveSession = session
+        session.start()
+    }
+
     CallScreen(
         controller = controller,
         llmConfig = llmConfig,
-        onSaveLlmConfig = { settingsStore.save(it) },
+        onSaveLlmConfig = { updated ->
+            settingsStore.save(updated)
+            if (ui.isLiveMode && updated.provider == LlmProvider.GEMINI && updated.apiKey.isNotBlank()) {
+                withMicPermission { startGeminiLiveSession(updated) }
+            }
+        },
         onPreviewVoice = { tts.previewVoice(it) },
         availableUpdate = availableRelease,
         updateProgress = updateProgress,
@@ -241,49 +292,7 @@ private fun VoiceAgentRoot() {
             } else {
                 withMicPermission {
                     if (llmConfig.provider == LlmProvider.GEMINI && llmConfig.apiKey.isNotBlank()) {
-                        speechBridge.stopListening()
-                        tts.stopNow()
-                        stopGeminiLive()
-                        liveResetTurn.set(true)
-                        controller.setLiveMode(true)
-                        val session = GeminiLiveSession(
-                            context = context,
-                            scope = scope,
-                            apiKey = llmConfig.apiKey,
-                            voicePreset = llmConfig.voicePreset,
-                            preferredLiveModel = ModelDiscoveryService.cachedLiveModel(
-                                apiKey = llmConfig.apiKey,
-                                baseUrl = llmConfig.baseUrl
-                            ).orEmpty(),
-                            baseRestUrl = llmConfig.baseUrl,
-                            onState = { state, label, level ->
-                                controller.applyLiveState(state, label, level)
-                            },
-                            onUserTranscript = { chunk ->
-                                controller.setLiveUserTranscript(
-                                    chunk = chunk,
-                                    resetTurn = liveResetTurn.getAndSet(false)
-                                )
-                            },
-                            onAssistantDelta = { delta, turnComplete ->
-                                controller.appendLiveAssistantText(delta, turnComplete)
-                            },
-                            onTurnFinished = {
-                                liveResetTurn.set(true)
-                            },
-                            onOpenAppTool = { appName ->
-                                AndroidAppLauncher.tryHandleOpenCommand(context, "open $appName")
-                                    ?: "App $appName not found on device"
-                            },
-                            onError = { message ->
-                                scope.launch(Dispatchers.Main.immediate) {
-                                    stopGeminiLive()
-                                    controller.reportLiveError(message)
-                                }
-                            }
-                        )
-                        liveSession = session
-                        session.start()
+                        startGeminiLiveSession(llmConfig)
                     } else {
                         stopGeminiLive()
                         controller.setLiveMode(true)

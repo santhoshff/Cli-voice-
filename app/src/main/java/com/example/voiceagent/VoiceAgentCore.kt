@@ -908,26 +908,28 @@ fun CallScreen(
 }
 
 object OpeningLogoTiming {
-    const val ENTRANCE_MS = 750L
-    const val SHOWCASE_MS = 2800L
-    const val EXIT_MS = 450L
+    const val ENTRANCE_MS = 900L
+    const val SHOWCASE_MS = 2550L
+    const val EXIT_MS = 550L
     const val TOTAL_MS = ENTRANCE_MS + SHOWCASE_MS + EXIT_MS
 }
 
 @Composable
 private fun OpeningLogoOverlay(onFinished: () -> Unit) {
-    val logoScale = remember { Animatable(0.52f) }
-    val logoRotation = remember { Animatable(-8f) }
+    val appleEaseOut = remember { androidx.compose.animation.core.CubicBezierEasing(0.16f, 1f, 0.3f, 1f) }
+    val logoScale = remember { Animatable(0.78f) }
+    val logoOffsetY = remember { Animatable(18f) }
     val logoAlpha = remember { Animatable(0f) }
-    val haloScale = remember { Animatable(0.35f) }
-    val haloSpin = remember { Animatable(0f) }
-    val orbitProgress = remember { Animatable(0f) }
-    val ring1Progress = remember { Animatable(0f) }
-    val ring2Progress = remember { Animatable(0f) }
-    val ring3Progress = remember { Animatable(0f) }
-    val sheenOffset = remember { Animatable(-0.6f) }
-    val subtitleAlpha = remember { Animatable(0f) }
-    val subtitleOffsetY = remember { Animatable(12f) }
+    val rimSweep = remember { Animatable(0f) }
+    val rimAlpha = remember { Animatable(1f) }
+    val sheenOffset = remember { Animatable(-0.7f) }
+    val auraScale = remember { Animatable(0.65f) }
+    val auraAlpha = remember { Animatable(0f) }
+    val titleAlpha = remember { Animatable(0f) }
+    val titleOffsetY = remember { Animatable(12f) }
+    val titleSpacing = remember { Animatable(5.5f) }
+    val dividerWidth = remember { Animatable(0f) }
+    val pulseProgress = remember { Animatable(0f) }
     val overlayAlpha = remember { Animatable(1f) }
     var dismissed by remember { mutableStateOf(false) }
 
@@ -941,77 +943,59 @@ private fun OpeningLogoOverlay(onFinished: () -> Unit) {
             return@LaunchedEffect
         }
 
-        // Total choreographed timeline: 4,000 ms
-        // Continuous aurora rotation spanning all 4 seconds
+        // Beat 1 (0 -> 900ms): Lunar crescent rim draw + crisp entrance settle
         launch {
-            haloSpin.animateTo(
-                targetValue = 180f,
-                animationSpec = tween(
-                    durationMillis = OpeningLogoTiming.TOTAL_MS.toInt(),
-                    easing = LinearEasing
-                )
-            )
-        }
-
-        // Beat 1 (0 - 750ms): Materialize, un-tilt, spring seat & draw orbital arc
-        launch {
-            logoAlpha.animateTo(1f, animationSpec = tween(280, easing = TransitionMotionTokens.EaseSmoothOut))
+            logoAlpha.animateTo(1f, animationSpec = tween(420, easing = appleEaseOut))
         }
         launch {
-            logoRotation.animateTo(0f, animationSpec = tween(550, easing = TransitionMotionTokens.EaseSmoothOut))
+            logoOffsetY.animateTo(0f, animationSpec = tween(720, easing = appleEaseOut))
         }
         launch {
-            haloScale.animateTo(1.18f, animationSpec = tween(OpeningLogoTiming.ENTRANCE_MS.toInt(), easing = TransitionMotionTokens.EaseSmoothOut))
+            logoScale.animateTo(1f, animationSpec = tween(820, easing = appleEaseOut))
         }
         launch {
-            orbitProgress.animateTo(1f, animationSpec = tween(900, easing = TransitionMotionTokens.EaseSmoothOut))
+            auraAlpha.animateTo(0.65f, animationSpec = tween(800, easing = appleEaseOut))
         }
         launch {
-            logoScale.animateTo(
-                targetValue = 1.0f,
-                animationSpec = spring(dampingRatio = 0.62f, stiffness = 260f)
-            )
+            auraScale.animateTo(1f, animationSpec = tween(900, easing = appleEaseOut))
+        }
+        launch {
+            rimSweep.animateTo(360f, animationSpec = tween(900, easing = appleEaseOut))
+            rimAlpha.animateTo(0.18f, animationSpec = tween(600, easing = TransitionMotionTokens.EaseSmoothOut))
         }
 
         delay(OpeningLogoTiming.ENTRANCE_MS)
 
-        // Beat 2 & 3 (750ms - 3550ms): Sonar ripples, glossy light sweep, subtitle rise, & living breath
+        // Beat 2 & 3 (900ms -> 3450ms): Silk sheen + Luna AI typography + subtle outer pulse
         launch {
-            ring1Progress.animateTo(1f, animationSpec = tween(1150, easing = TransitionMotionTokens.EaseSmoothOut))
+            delay(120L)
+            sheenOffset.animateTo(1.7f, animationSpec = tween(950, easing = appleEaseOut))
         }
         launch {
             delay(180L)
-            sheenOffset.animateTo(1.6f, animationSpec = tween(820, easing = TransitionMotionTokens.EaseSmoothOut))
-            delay(480L)
-            sheenOffset.snapTo(-0.6f)
-            sheenOffset.animateTo(1.6f, animationSpec = tween(820, easing = TransitionMotionTokens.EaseSmoothOut))
+            launch { titleAlpha.animateTo(1f, animationSpec = tween(520, easing = appleEaseOut)) }
+            launch { titleOffsetY.animateTo(0f, animationSpec = tween(520, easing = appleEaseOut)) }
+            titleSpacing.animateTo(1.2f, animationSpec = tween(760, easing = appleEaseOut))
         }
         launch {
-            delay(200L)
-            launch { subtitleAlpha.animateTo(1f, animationSpec = tween(420, easing = TransitionMotionTokens.EaseSmoothOut)) }
-            subtitleOffsetY.animateTo(0f, animationSpec = tween(420, easing = TransitionMotionTokens.EaseSmoothOut))
+            delay(460L)
+            dividerWidth.animateTo(1f, animationSpec = tween(520, easing = appleEaseOut))
         }
         launch {
-            delay(680L)
-            ring2Progress.animateTo(1f, animationSpec = tween(1150, easing = TransitionMotionTokens.EaseSmoothOut))
+            delay(900L)
+            pulseProgress.animateTo(1f, animationSpec = tween(1400, easing = TransitionMotionTokens.EaseSmoothOut))
         }
         launch {
-            delay(1480L)
-            ring3Progress.animateTo(1f, animationSpec = tween(1150, easing = TransitionMotionTokens.EaseSmoothOut))
-        }
-        launch {
-            delay(450L)
-            logoScale.animateTo(1.055f, animationSpec = tween(720, easing = TransitionMotionTokens.EaseSmoothOut))
-            haloScale.animateTo(1.28f, animationSpec = tween(720, easing = TransitionMotionTokens.EaseSmoothOut))
-            logoScale.animateTo(1.0f, animationSpec = tween(720, easing = TransitionMotionTokens.EaseSmoothOut))
-            haloScale.animateTo(1.15f, animationSpec = tween(720, easing = TransitionMotionTokens.EaseSmoothOut))
+            delay(750L)
+            auraScale.animateTo(1.10f, animationSpec = tween(900, easing = TransitionMotionTokens.EaseSmoothOut))
+            auraScale.animateTo(1.0f, animationSpec = tween(900, easing = TransitionMotionTokens.EaseSmoothOut))
         }
 
         delay(OpeningLogoTiming.SHOWCASE_MS)
 
-        // Beat 4 (3550ms - 4000ms): Smooth zoom hand-off & dissolve into center orb
+        // Beat 4 (3450ms -> 4000ms): Calm depth hand-off to center orb
         launch {
-            logoScale.animateTo(1.18f, animationSpec = tween(OpeningLogoTiming.EXIT_MS.toInt(), easing = TransitionMotionTokens.EaseSmoothOut))
+            logoScale.animateTo(0.93f, animationSpec = tween(OpeningLogoTiming.EXIT_MS.toInt(), easing = TransitionMotionTokens.EaseSmoothOut))
         }
         overlayAlpha.animateTo(
             targetValue = 0f,
@@ -1026,7 +1010,7 @@ private fun OpeningLogoOverlay(onFinished: () -> Unit) {
             .graphicsLayer { alpha = overlayAlpha.value }
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF06080E), Color(0xFF0D1322), Color(0xFF07090E))
+                    listOf(Color(0xFF05060B), Color(0xFF0A0E18), Color(0xFF05060B))
                 )
             )
             .clickable(
@@ -1036,107 +1020,86 @@ private fun OpeningLogoOverlay(onFinished: () -> Unit) {
             ),
         contentAlignment = Alignment.Center
     ) {
-        // Soft-feathered rotating dual-tone aurora glow (no hard circle boundary)
+        // Subtle ambient lunar aura (crimson + silver-indigo)
         Canvas(
             modifier = Modifier
-                .size(290.dp)
+                .size(280.dp)
                 .graphicsLayer {
-                    scaleX = haloScale.value
-                    scaleY = haloScale.value
-                    rotationZ = haloSpin.value
-                    alpha = logoAlpha.value * 0.78f
+                    scaleX = auraScale.value
+                    scaleY = auraScale.value
+                    alpha = auraAlpha.value
                 }
         ) {
-            val w = size.width
-            val h = size.height
-            val cyanCenter = Offset(w * 0.40f, h * 0.42f)
-            val roseCenter = Offset(w * 0.60f, h * 0.58f)
+            val center = Offset(size.width / 2f, size.height / 2f)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        Color(0xFF22D3EE).copy(alpha = 0.42f),
-                        Color(0xFF2B5CFF).copy(alpha = 0.16f),
+                        Color(0xFFFF1F5A).copy(alpha = 0.22f),
+                        Color(0xFF6366F1).copy(alpha = 0.14f),
                         Color.Transparent
                     ),
-                    center = cyanCenter,
-                    radius = w * 0.46f
+                    center = center,
+                    radius = size.minDimension * 0.48f
                 ),
-                center = cyanCenter,
-                radius = w * 0.46f
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color(0xFFFF005C).copy(alpha = 0.36f),
-                        Color(0xFF7C3AED).copy(alpha = 0.14f),
-                        Color.Transparent
-                    ),
-                    center = roseCenter,
-                    radius = w * 0.46f
-                ),
-                center = roseCenter,
-                radius = w * 0.46f
+                center = center,
+                radius = size.minDimension * 0.48f
             )
         }
 
-        // Concentric sonic ripples + orbital luminous arc
-        Canvas(modifier = Modifier.size(260.dp)) {
+        // Single clean lunar pulse & perimeter rim
+        Canvas(modifier = Modifier.size(220.dp)) {
             val center = Offset(size.width / 2f, size.height / 2f)
-            val baseRadius = 54.dp.toPx()
 
-            listOf(ring1Progress.value, ring2Progress.value, ring3Progress.value).forEach { p ->
-                if (p > 0f && p < 1f) {
-                    val radius = baseRadius + p * 74.dp.toPx()
-                    val alpha = (1f - p) * 0.38f * logoAlpha.value
-                    drawCircle(
-                        color = Color(0xFF22D3EE).copy(alpha = alpha),
-                        radius = radius,
-                        center = center,
-                        style = Stroke(width = (2.2f * (1f - p * 0.6f)).dp.toPx())
-                    )
-                }
+            val p = pulseProgress.value
+            if (p > 0f && p < 1f) {
+                val r = 56.dp.toPx() + p * 48.dp.toPx()
+                drawCircle(
+                    color = Color.White.copy(alpha = (1f - p) * 0.24f),
+                    radius = r,
+                    center = center,
+                    style = Stroke(width = 1.2.dp.toPx())
+                )
             }
 
-            if (orbitProgress.value > 0f) {
-                val arcRadius = 60.dp.toPx()
+            if (rimSweep.value > 0f) {
+                val ringRadius = 60.dp.toPx()
                 drawArc(
                     brush = Brush.sweepGradient(
                         listOf(
-                            Color(0xFF22D3EE),
-                            Color(0xFF2B5CFF),
-                            Color(0xFFFF005C),
-                            Color(0xFF22D3EE)
+                            Color.White.copy(alpha = 0.10f),
+                            Color.White.copy(alpha = 0.85f),
+                            Color(0xFFFF2D55),
+                            Color.White.copy(alpha = 0.10f)
                         )
                     ),
-                    startAngle = -90f + haloSpin.value * 0.8f,
-                    sweepAngle = 360f * orbitProgress.value,
+                    startAngle = -90f,
+                    sweepAngle = rimSweep.value,
                     useCenter = false,
-                    topLeft = Offset(center.x - arcRadius, center.y - arcRadius),
-                    size = Size(arcRadius * 2f, arcRadius * 2f),
-                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
-                    alpha = logoAlpha.value * 0.72f
+                    topLeft = Offset(center.x - ringRadius, center.y - ringRadius),
+                    size = Size(ringRadius * 2f, ringRadius * 2f),
+                    style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round),
+                    alpha = rimAlpha.value * logoAlpha.value
                 )
             }
         }
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             Box(
-                modifier = Modifier
-                    .graphicsLayer {
-                        scaleX = logoScale.value
-                        scaleY = logoScale.value
-                        rotationZ = logoRotation.value
-                        alpha = logoAlpha.value
-                    }
+                modifier = Modifier.graphicsLayer {
+                    scaleX = logoScale.value
+                    scaleY = logoScale.value
+                    translationY = logoOffsetY.value
+                    alpha = logoAlpha.value
+                }
             ) {
                 Surface(
                     shape = RoundedCornerShape(28.dp),
-                    color = Color(0xFF121826),
-                    border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.28f)),
-                    shadowElevation = 22.dp,
+                    color = Color(0xFF0E1320),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                    shadowElevation = 24.dp,
                     modifier = Modifier.size(104.dp)
                 ) {
                     Image(
@@ -1148,16 +1111,16 @@ private fun OpeningLogoOverlay(onFinished: () -> Unit) {
                             .drawWithContent {
                                 drawContent()
                                 val pos = sheenOffset.value
-                                if (pos > -0.55f && pos < 1.55f) {
+                                if (pos > -0.65f && pos < 1.65f) {
                                     val w = size.width
                                     val h = size.height
-                                    val band = w * 0.36f
+                                    val band = w * 0.45f
                                     val startX = pos * (w + band) - band
                                     drawRect(
                                         brush = Brush.linearGradient(
                                             colors = listOf(
                                                 Color.Transparent,
-                                                Color.White.copy(alpha = 0.34f),
+                                                Color.White.copy(alpha = 0.22f),
                                                 Color.Transparent
                                             ),
                                             start = Offset(startX, 0f),
@@ -1172,28 +1135,33 @@ private fun OpeningLogoOverlay(onFinished: () -> Unit) {
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.graphicsLayer {
+                    alpha = titleAlpha.value
+                    translationY = titleOffsetY.value
+                }
             ) {
-                TextReveal(
-                    text = "Luna AI",
-                    unit = RevealUnit.CHARACTERS,
-                    preset = RevealPreset.RISE,
-                    durationSec = 0.70f,
-                    delaySec = 0.35f,
-                    color = Color.White.copy(alpha = 0.96f),
-                    textStyle = MaterialTheme.typography.headlineSmall.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.5.sp
-                    )
-                )
                 Text(
-                    text = "Live Voice Assistant",
-                    color = Color.White.copy(alpha = 0.58f),
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.graphicsLayer {
-                        alpha = subtitleAlpha.value
-                        translationY = subtitleOffsetY.value
-                    }
+                    text = "LUNA AI",
+                    color = Color.White.copy(alpha = 0.96f),
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = titleSpacing.value.sp
+                )
+
+                Box(
+                    modifier = Modifier
+                        .width((44f * dividerWidth.value).dp)
+                        .height(1.5.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    Color.Transparent,
+                                    Color(0xFFFF2D55).copy(alpha = 0.85f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
                 )
             }
         }

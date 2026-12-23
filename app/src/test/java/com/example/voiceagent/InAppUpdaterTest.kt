@@ -93,7 +93,7 @@ class InAppUpdaterTest {
     }
 
     @Test
-    fun `buildSetupJson includes low-latency thinkingBudget and VAD hints by default and omits when disabled`() {
+    fun `buildSetupJson omits experimental hints by default and includes them when enabled`() {
         val fastSetup = JSONObject(
             GeminiLiveProtocol.buildSetupJson(
                 model = "gemini-2.5-flash-native-audio-preview-12-2025",
@@ -115,14 +115,13 @@ class InAppUpdaterTest {
                 .getInt("silenceDurationMs")
         )
 
-        val fallbackSetup = JSONObject(
+        val defaultSetup = JSONObject(
             GeminiLiveProtocol.buildSetupJson(
                 model = "gemini-2.0-flash-live-001",
-                voiceName = "Aoede",
-                includeLowLatencyHints = false
+                voiceName = "Aoede"
             )
         ).getJSONObject("setup")
-        assertFalse(fallbackSetup.getJSONObject("generationConfig").has("thinkingConfig"))
-        assertFalse(fallbackSetup.has("realtimeInputConfig"))
+        assertFalse(defaultSetup.getJSONObject("generationConfig").has("thinkingConfig"))
+        assertFalse(defaultSetup.has("realtimeInputConfig"))
     }
 }

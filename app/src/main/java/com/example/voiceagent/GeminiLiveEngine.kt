@@ -74,7 +74,7 @@ object GeminiLiveProtocol {
         systemPrompt: String = LIVE_SYSTEM_PROMPT,
         includeTranscriptions: Boolean = true,
         includeTools: Boolean = true,
-        includeLowLatencyHints: Boolean = true
+        includeLowLatencyHints: Boolean = false
     ): String {
         val modelPath = if (model.startsWith("models/")) model else "models/$model"
         val generationConfig = JSONObject()
@@ -413,19 +413,17 @@ class GeminiLiveSession(
         isModelSpeaking = false
         onState(AgentState.THINKING, "Connecting…", 0.02f)
 
-        // Pre-warm playback pipeline & connect WebSocket immediately without waiting for HTTP /models
-        initPlayback()
-        if (wsEndpointOverride == null && client === SharedHttp.client) {
-            ModelDiscoveryService.warmUpAsync(scope, apiKey, baseRestUrl)
+        scope.launch(Dispatchers.IO) {
+            val candidates = resolveCandidateModels()
+            if (closedByUser) return@launch
+            connectWithFallback(
+                candidates = candidates,
+                index = 0,
+                includeTranscriptions = true,
+                includeTools = true,
+                includeLowLatencyHints = false
+            )
         }
-        val candidates = resolveImmediateCandidates()
-        connectWithFallback(
-            candidates = candidates,
-            index = 0,
-            includeTranscriptions = true,
-            includeTools = true,
-            includeLowLatencyHints = true
-        )
     }
 
     fun stop() {
@@ -442,10 +440,12 @@ class GeminiLiveSession(
         releaseAudio()
     }
 
-    private fun resolveImmediateCandidates(): List<String> {
+    private suspend fun resolveCandidateModels(): List<String> {
         val list = linkedSetOf<String>()
         if (preferredLiveModel.isNotBlank()) list += preferredLiveModel
-        ModelDiscoveryService.cachedModels(apiKey, baseRestUrl)?.liveAudioModels?.forEach { list += it }
+        val discovered = ModelDiscoveryService.cachedModels(apiKey, baseRestUrl)
+            ?: ModelDiscoveryService.discoverModels(apiKey, baseRestUrl, client).getOrNull()
+        discovered?.liveAudioModels?.forEach { list += it }
         GeminiLiveProtocol.FALLBACK_LIVE_MODELS.forEach { list += it }
         return list.toList()
     }
@@ -493,7 +493,7 @@ class GeminiLiveSession(
                     index = index + 1,
                     includeTranscriptions = true,
                     includeTools = true,
-                    includeLowLatencyHints = true
+                    includeLowLatencyHints = false
                 )
             }
         }
@@ -526,7 +526,7 @@ class GeminiLiveSession(
                         LiveServerEvent.SetupComplete -> {
                             setupAcked = true
                             receivedOutputTranscriptThisTurn = false
-                            if (audioTrack == null) initPlayback()
+                            initPlayback()
                             startMicCapture(webSocket)
                             onState(AgentState.LISTENING, "Listening", 0f)
                         }
@@ -610,7 +610,7 @@ class GeminiLiveSession(
             24_000,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(1920)
+        ).coerceAtLeast(4096)
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(
@@ -626,9 +626,8 @@ class GeminiLiveSession(
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .build()
             )
-            .setBufferSizeInBytes(minBuf)
+            .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
             .apply { play() }
         audioTrack = track
@@ -718,35 +717,25 @@ class GeminiLiveSession(
         }
 
         captureJob = scope.launch(Dispatchers.IO) {
-            val chunkBytes = ByteArray(640) // 20ms @ 16kHz 16-bit mono PCM (VoIP low-latency)
-            val silenceBytes = ByteArray(640)
+            val chunkBytes = ByteArray(640) // Continuous 20ms @ 16kHz 16-bit mono PCM
             recorder.startRecording()
             var lastUiMs = 0L
-            var lastVoiceActiveMs = 0L
-            var tailSentAfterVoice = false
             try {
                 while (isActive && !closedByUser) {
                     val read = recorder.read(chunkBytes, 0, chunkBytes.size)
                     if (read > 0) {
                         val slice = if (read == chunkBytes.size) chunkBytes else chunkBytes.copyOf(read)
-                        val rms = GeminiLiveProtocol.computePcm16Rms(slice)
-                        val now = System.currentTimeMillis()
-                        val isNearSpeech = rms >= 0.016f
-                        if (isNearSpeech) {
-                            lastVoiceActiveMs = now
-                            tailSentAfterVoice = true
-                            if (!isModelSpeaking && now - lastUiMs >= 40L) {
+                        if (!isModelSpeaking) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiMs >= 40L) {
                                 lastUiMs = now
-                                onState(AgentState.LISTENING, "Listening", rms)
+                                val rms = GeminiLiveProtocol.computePcm16Rms(slice)
+                                if (rms > 0.014f) {
+                                    onState(AgentState.LISTENING, "Listening", rms)
+                                }
                             }
-                            webSocket.send(GeminiLiveProtocol.buildAudioChunkJson(slice, sampleRate))
-                        } else if (tailSentAfterVoice && now - lastVoiceActiveMs <= 420L) {
-                            // Stream clean silence for 420ms so server VAD (300ms) ends turn immediately,
-                            // then gate off distant background chatter
-                            webSocket.send(GeminiLiveProtocol.buildAudioChunkJson(silenceBytes, sampleRate))
-                        } else {
-                            tailSentAfterVoice = false
                         }
+                        webSocket.send(GeminiLiveProtocol.buildAudioChunkJson(slice, sampleRate))
                     }
                 }
             } finally {
