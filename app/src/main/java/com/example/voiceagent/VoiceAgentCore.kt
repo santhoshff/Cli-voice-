@@ -1178,9 +1178,8 @@ private fun OpeningLogoOverlay(onFinished: () -> Unit) {
                     text = "CliVoice",
                     unit = RevealUnit.CHARACTERS,
                     preset = RevealPreset.RISE,
-                    duration = 0.70,
-                    delay = 0.35,
-                    highlights = listOf("Voice"),
+                    durationSec = 0.70f,
+                    delaySec = 0.35f,
                     color = Color.White.copy(alpha = 0.96f),
                     textStyle = MaterialTheme.typography.headlineSmall.copy(
                         fontWeight = FontWeight.SemiBold,
