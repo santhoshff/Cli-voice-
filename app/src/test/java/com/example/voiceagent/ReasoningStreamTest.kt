@@ -119,4 +119,13 @@ class ReasoningStreamTest {
             controllerScope.cancel()
         }
     }
+
+    @Test
+    fun `OpeningLogoTiming spans exact 4-second choreography`() {
+        assertEquals(4_000L, OpeningLogoTiming.TOTAL_MS)
+        assertEquals(
+            OpeningLogoTiming.TOTAL_MS,
+            OpeningLogoTiming.ENTRANCE_MS + OpeningLogoTiming.SHOWCASE_MS + OpeningLogoTiming.EXIT_MS
+        )
+    }
 }
