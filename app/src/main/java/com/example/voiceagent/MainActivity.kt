@@ -57,6 +57,54 @@ private fun VoiceAgentRoot() {
     val reopenMicJob = remember { arrayOfNulls<Job>(1) }
     val silentRetryCount = remember { intArrayOf(0) }
 
+    var availableRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableStateOf<Float?>(null) }
+    var updateStatus by remember { mutableStateOf<String?>(null) }
+
+    fun checkUpdates(showUpToDateMessage: Boolean) {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        if (showUpToDateMessage) updateStatus = "Checking for updates..."
+        scope.launch {
+            val res = InAppUpdater.checkForUpdate(BuildConfig.VERSION_CODE)
+            checkingUpdate = false
+            res.onSuccess { release ->
+                availableRelease = release
+                if (release != null) {
+                    updateStatus = "Update v${release.versionName} ready to install"
+                } else if (showUpToDateMessage) {
+                    updateStatus = "Up to date (v${BuildConfig.VERSION_NAME})"
+                }
+            }.onFailure { err ->
+                if (showUpToDateMessage) {
+                    updateStatus = err.message ?: "Update check failed"
+                }
+            }
+        }
+    }
+
+    fun installAvailableUpdate() {
+        val release = availableRelease ?: return
+        if (updateProgress != null) return
+        updateProgress = 0f
+        updateStatus = "Downloading v${release.versionName}..."
+        scope.launch {
+            val res = InAppUpdater.downloadUpdateApk(context, release.apkDownloadUrl) { p ->
+                scope.launch(Dispatchers.Main.immediate) {
+                    updateProgress = p
+                }
+            }
+            updateProgress = null
+            res.onSuccess { apkFile ->
+                val hint = InAppUpdater.launchApkInstaller(context, apkFile)
+                updateStatus = hint ?: "Installer opened for v${release.versionName}"
+            }.onFailure { err ->
+                updateStatus = err.message ?: "Update download failed"
+            }
+        }
+    }
+
     fun stopGeminiLive() {
         liveSession?.stop()
         liveSession = null
@@ -79,8 +127,8 @@ private fun VoiceAgentRoot() {
             controller.onSpeechPlaybackFinished()
             val usingGeminiLive = llmConfig.provider == LlmProvider.GEMINI && llmConfig.apiKey.isNotBlank()
             if (!usingGeminiLive && controller.uiState.value.isLiveMode) {
-                // Cooldown prevents SpeechRecognizer from picking up speaker echo
-                scheduleMicReopen(450L)
+                // Short cooldown avoids speaker echo while reopening SpeechRecognizer fast
+                scheduleMicReopen(200L)
             }
         }
     }
@@ -97,7 +145,7 @@ private fun VoiceAgentRoot() {
                         errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
                     if (canRetry && silentRetryCount[0] < 2) {
                         silentRetryCount[0] += 1
-                        scheduleMicReopen(650L)
+                        scheduleMicReopen(250L)
                     } else {
                         silentRetryCount[0] = 0
                         controller.setLiveMode(false)
@@ -114,8 +162,18 @@ private fun VoiceAgentRoot() {
         }
     }
 
+    LaunchedEffect(Unit) {
+        checkUpdates(showUpToDateMessage = false)
+    }
+
     LaunchedEffect(tts, llmConfig.voicePreset) {
         tts.setVoicePreset(llmConfig.voicePreset)
+    }
+
+    LaunchedEffect(llmConfig.provider, llmConfig.apiKey, llmConfig.baseUrl) {
+        if (llmConfig.provider == LlmProvider.GEMINI && llmConfig.apiKey.isNotBlank()) {
+            ModelDiscoveryService.warmUpAsync(scope, llmConfig.apiKey, llmConfig.baseUrl)
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -154,6 +212,12 @@ private fun VoiceAgentRoot() {
         llmConfig = llmConfig,
         onSaveLlmConfig = { settingsStore.save(it) },
         onPreviewVoice = { tts.previewVoice(it) },
+        availableUpdate = availableRelease,
+        updateProgress = updateProgress,
+        updateStatus = updateStatus,
+        checkingUpdate = checkingUpdate,
+        onCheckUpdate = { checkUpdates(showUpToDateMessage = true) },
+        onInstallUpdate = { installAvailableUpdate() },
         onMicClick = {
             withMicPermission {
                 reopenMicJob[0]?.cancel()
@@ -187,6 +251,10 @@ private fun VoiceAgentRoot() {
                             scope = scope,
                             apiKey = llmConfig.apiKey,
                             voicePreset = llmConfig.voicePreset,
+                            preferredLiveModel = ModelDiscoveryService.cachedLiveModel(
+                                apiKey = llmConfig.apiKey,
+                                baseUrl = llmConfig.baseUrl
+                            ).orEmpty(),
                             baseRestUrl = llmConfig.baseUrl,
                             onState = { state, label, level ->
                                 controller.applyLiveState(state, label, level)

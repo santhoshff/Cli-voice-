@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
@@ -30,7 +30,21 @@ jobs:
       - name: Run Unit Tests & Build Debug APK
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          APP_VERSION_CODE: ${{ github.run_number }}
+          APP_VERSION_NAME: 1.0.${{ github.run_number }}
         run: gradle testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Publish In-App OTA Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          APK="app/build/outputs/apk/debug/cli-voice-${TAG}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          gh release create "$TAG" "$APK" \
+            --title "CliVoice ${TAG}" \
+            --notes "Automated OTA build #${{ github.run_number }} (${{ github.sha }})" \
+            --latest
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4

@@ -3,6 +3,7 @@ package com.example.voiceagent
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -36,6 +37,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -618,7 +620,13 @@ fun CallScreen(
     onSaveLlmConfig: (LlmConfig) -> Unit = {},
     onPreviewVoice: (VoicePreset) -> Unit = {},
     onMicClick: () -> Unit = {},
-    onLiveToggle: () -> Unit = {}
+    onLiveToggle: () -> Unit = {},
+    availableUpdate: AppReleaseInfo? = null,
+    updateProgress: Float? = null,
+    updateStatus: String? = null,
+    checkingUpdate: Boolean = false,
+    onCheckUpdate: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {}
 ) {
     val ui by controller.uiState.collectAsState()
     var draft by remember { mutableStateOf("") }
@@ -645,7 +653,7 @@ fun CallScreen(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Start,
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 AppLogoBadge(
@@ -653,6 +661,32 @@ fun CallScreen(
                     configured = llmConfig.apiKey.isNotBlank(),
                     onClick = { showSettings = true }
                 )
+
+                if (availableUpdate != null || updateProgress != null) {
+                    val badgeText = when {
+                        updateProgress != null -> "Updating ${(updateProgress * 100).toInt()}%"
+                        availableUpdate != null -> "Update v${availableUpdate.versionName}"
+                        else -> ""
+                    }
+                    Surface(
+                        shape = CircleShape,
+                        color = Color(0xFF22D3EE).copy(alpha = 0.18f),
+                        border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = 0.55f)),
+                        modifier = Modifier.clickable(
+                            enabled = updateProgress == null,
+                            role = Role.Button,
+                            onClick = onInstallUpdate
+                        )
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = Color(0xFFECFEFF),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.weight(0.28f))
@@ -823,7 +857,109 @@ fun CallScreen(
                 onSave = { updated ->
                     onSaveLlmConfig(updated)
                     showSettings = false
+                },
+                availableUpdate = availableUpdate,
+                updateProgress = updateProgress,
+                updateStatus = updateStatus,
+                checkingUpdate = checkingUpdate,
+                onCheckUpdate = onCheckUpdate,
+                onInstallUpdate = onInstallUpdate
+            )
+        }
+
+        var showOpeningLogo by remember { mutableStateOf(true) }
+        if (showOpeningLogo) {
+            OpeningLogoOverlay(onFinished = { showOpeningLogo = false })
+        }
+    }
+}
+
+@Composable
+private fun OpeningLogoOverlay(onFinished: () -> Unit) {
+    val logoScale = remember { Animatable(0.62f) }
+    val logoAlpha = remember { Animatable(0f) }
+    val overlayAlpha = remember { Animatable(1f) }
+    val haloScale = remember { Animatable(0.55f) }
+
+    LaunchedEffect(Unit) {
+        launch {
+            logoAlpha.animateTo(1f, animationSpec = tween(220))
+        }
+        launch {
+            haloScale.animateTo(1.22f, animationSpec = tween(580))
+        }
+        logoScale.animateTo(
+            targetValue = 1.0f,
+            animationSpec = spring(dampingRatio = 0.56f, stiffness = 340f)
+        )
+        delay(320L)
+        launch {
+            logoScale.animateTo(1.10f, animationSpec = tween(260))
+        }
+        overlayAlpha.animateTo(0f, animationSpec = tween(260))
+        onFinished()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = overlayAlpha.value }
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0xFF07090F), Color(0xFF0D121F), Color(0xFF07090E))
+                )
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(190.dp)
+                .graphicsLayer {
+                    scaleX = haloScale.value
+                    scaleY = haloScale.value
+                    alpha = logoAlpha.value * 0.45f
                 }
+                .background(
+                    Brush.radialGradient(
+                        listOf(
+                            Color(0xFF22D3EE).copy(alpha = 0.55f),
+                            Color(0xFFFF005C).copy(alpha = 0.22f),
+                            Color.Transparent
+                        )
+                    ),
+                    CircleShape
+                )
+        )
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier.graphicsLayer {
+                scaleX = logoScale.value
+                scaleY = logoScale.value
+                alpha = logoAlpha.value
+            }
+        ) {
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = Color(0xFF121826),
+                border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.24f)),
+                shadowElevation = 18.dp,
+                modifier = Modifier.size(92.dp)
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.app_logo),
+                    contentDescription = "CliVoice opening logo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
+            Text(
+                text = "CliVoice",
+                color = Color.White.copy(alpha = 0.94f),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold
             )
         }
     }
@@ -837,7 +973,13 @@ fun LlmSettingsDialog(
     onSave: (LlmConfig) -> Unit,
     onDiscoverModels: suspend (String, String) -> Result<DiscoveredModels> = { key, url ->
         ModelDiscoveryService.discoverModels(apiKey = key, baseUrl = url)
-    }
+    },
+    availableUpdate: AppReleaseInfo? = null,
+    updateProgress: Float? = null,
+    updateStatus: String? = null,
+    checkingUpdate: Boolean = false,
+    onCheckUpdate: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var provider by remember(initial) { mutableStateOf(initial.provider) }
@@ -1043,6 +1185,61 @@ fun LlmSettingsDialog(
                             }
                         }
                     }
+                }
+
+                HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+
+                Text(
+                    "App Updates (v${BuildConfig.VERSION_NAME})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onCheckUpdate,
+                        enabled = !checkingUpdate && updateProgress == null,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (checkingUpdate) "Checking..." else "Check Updates")
+                    }
+                    if (availableUpdate != null) {
+                        Button(
+                            onClick = onInstallUpdate,
+                            enabled = updateProgress == null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                if (updateProgress != null) {
+                                    "${(updateProgress * 100).toInt()}%"
+                                } else {
+                                    "Install v${availableUpdate.versionName}"
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (updateProgress != null) {
+                    LinearProgressIndicator(
+                        progress = { updateProgress.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                updateStatus?.let { msg ->
+                    Text(
+                        text = msg,
+                        color = if (msg.contains("ready", ignoreCase = true) || msg.contains("up to date", ignoreCase = true)) {
+                            Color(0xFF4ADE80)
+                        } else {
+                            Color(0xFF93C5FD)
+                        },
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
             }
         },

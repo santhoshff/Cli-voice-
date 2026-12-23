@@ -35,9 +35,9 @@ import java.util.UUID
 import kotlin.math.sqrt
 
 private const val VOICE_SYSTEM_PROMPT =
-    "You are a warm, natural voice assistant on Android. " +
+    "You are a warm, ultra-fast voice assistant on Android. " +
         "Reply in plain spoken sentences with NO markdown, no asterisks, no bullet points, and no emojis. " +
-        "Keep answers concise (1 to 3 sentences unless asked for detail) and reply in the user's language (English or Tamil)."
+        "Keep answers very concise (1 to 2 short sentences unless asked for detail) and reply in the user's language (English or casual everyday spoken Tamil/Tanglish, never formal literary Tamil)."
 
 enum class VoicePreset(
     val displayName: String,
@@ -315,6 +315,7 @@ class ClauseStreamingTts(
     private var lastQueuedId: String? = null
     private var streamEnded = false
     private var activePreset: VoicePreset = VoicePreset.NOVA
+    private var spokenFirstClause = false
 
     private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { status ->
         if (status == TextToSpeech.SUCCESS) {
@@ -388,7 +389,10 @@ class ClauseStreamingTts(
         if (splitIdx >= 0) {
             val sentence = cleanForSpeech(text.substring(0, splitIdx + 1))
             buffer.delete(0, splitIdx + 1)
-            if (sentence.isNotEmpty()) speakClause(sentence)
+            if (sentence.isNotEmpty()) {
+                spokenFirstClause = true
+                speakClause(sentence)
+            }
         }
     }
 
@@ -408,6 +412,7 @@ class ClauseStreamingTts(
     override fun stopNow() {
         buffer.clear()
         streamEnded = false
+        spokenFirstClause = false
         lastQueuedId = null
         if (ready) tts.stop()
     }
@@ -428,13 +433,15 @@ class ClauseStreamingTts(
         for (i in text.indices) {
             val ch = text[i]
             if (ch == '.' || ch == '!' || ch == '?' || ch == '\n') {
-                // Only split at period if followed by space/end or enough text (avoid splitting "e.g." / numbers)
                 if (ch != '.' || i == text.lastIndex || text[i + 1].isWhitespace()) {
                     return i
                 }
+            } else if (!spokenFirstClause && i >= 24 && (ch == ',' || ch == ';' || ch == ':')) {
+                return i
             }
         }
-        return if (text.length >= 160) text.lastIndexOf(' ') else -1
+        val cap = if (spokenFirstClause) 120 else 48
+        return if (text.length >= cap) text.lastIndexOf(' ') else -1
     }
 
     private fun cleanForSpeech(raw: String): String =
@@ -444,8 +451,8 @@ class ClauseStreamingTts(
 }
 
 /**
- * Streaming Android [SpeechRecognizer] bridge with single-result session guard and noise gate
- * so OEM ROMs (Xiaomi/MIUI/HyperOS) never fire duplicate turns or tight retry loops.
+ * Streaming Android [SpeechRecognizer] bridge with fast silence endpointing,
+ * partial-transcript fallback (when OEMs drop final `onResults`), and single-result session guard.
  */
 class AndroidSpeechRecognizerBridge(
     private val context: Context,
@@ -456,6 +463,7 @@ class AndroidSpeechRecognizerBridge(
     private var recognizer: SpeechRecognizer? = null
     private var active = false
     private var sessionDelivered = false
+    private var lastPartialText = ""
 
     fun startListening() {
         mainHandler.post {
@@ -469,6 +477,7 @@ class AndroidSpeechRecognizerBridge(
             recognizer = sr
             active = true
             sessionDelivered = false
+            lastPartialText = ""
             controller.setDictating(true)
 
             sr.setRecognitionListener(object : RecognitionListener {
@@ -493,7 +502,9 @@ class AndroidSpeechRecognizerBridge(
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
                         .orEmpty()
-                    if (text.isNotBlank()) {
+                        .trim()
+                    if (text.isNotEmpty()) {
+                        lastPartialText = text
                         controller.emit(AgentEvent.UserUtterance(transcript = text, isFinal = false))
                     }
                 }
@@ -501,10 +512,12 @@ class AndroidSpeechRecognizerBridge(
                 override fun onResults(results: Bundle?) {
                     if (sessionDelivered) return
                     sessionDelivered = true
-                    val text = results
+                    val finalText = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
                         .orEmpty()
+                        .trim()
+                    val text = finalText.ifBlank { lastPartialText }
                     stopInternal()
                     if (text.isNotBlank()) {
                         controller.submitVoiceOrText(text)
@@ -517,8 +530,18 @@ class AndroidSpeechRecognizerBridge(
                 override fun onError(error: Int) {
                     if (sessionDelivered) return
                     sessionDelivered = true
+                    val recovered = lastPartialText.trim()
+                    val canPromotePartial = recovered.isNotEmpty() && (
+                        error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                        )
                     stopInternal()
-                    onListeningEnded(false, error)
+                    if (canPromotePartial) {
+                        controller.submitVoiceOrText(recovered)
+                        onListeningEnded(true, null)
+                    } else {
+                        onListeningEnded(false, error)
+                    }
                 }
 
                 override fun onEndOfSpeech() {}
@@ -529,6 +552,9 @@ class AndroidSpeechRecognizerBridge(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 350L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
             }
             sr.startListening(intent)
         }
@@ -548,6 +574,7 @@ class AndroidSpeechRecognizerBridge(
 
     private fun stopInternal() {
         active = false
+        lastPartialText = ""
         runCatching { recognizer?.cancel() }
         runCatching { recognizer?.destroy() }
         recognizer = null

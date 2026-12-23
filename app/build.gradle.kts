@@ -8,21 +8,36 @@ val geminiKey = (System.getenv("GEMINI_API_KEY") ?: "")
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 
+val appVerCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 1
+val appVerName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.$appVerCode"
+
 android {
     namespace = "com.example.voiceagent"
     compileSdk = 35
+
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug-ota.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
 
     defaultConfig {
         applicationId = "com.example.voiceagent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = appVerCode
+        versionName = appVerName
 
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiKey\"")
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }
