@@ -230,4 +230,39 @@ class ReactiveAgentControllerTest {
             controllerScope.cancel()
         }
     }
+
+    @Test
+    fun `alwaysSpeakReplies routes mic and text replies to speechSink outside Live mode`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controllerScope = CoroutineScope(dispatcher + SupervisorJob())
+        try {
+            val gateway = object : StreamingModelGateway {
+                override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> = flow {
+                    emit("Hello ")
+                    emit("Sandy!")
+                }
+            }
+            val sink = RecordingSpeechSink()
+            val controller = ReactiveAgentController(
+                scope = controllerScope,
+                modelGateway = gateway,
+                speechSink = sink,
+                ioDispatcher = dispatcher,
+                alwaysSpeakReplies = true
+            )
+
+            controller.submitVoiceOrText("Hi Luna")
+            advanceUntilIdle()
+
+            assertEquals(listOf("Hello ", "Sandy!"), sink.tokens)
+            assertEquals(1, sink.finishCount)
+            assertEquals(AgentState.SPEAKING, controller.uiState.value.agentState)
+
+            controller.onSpeechPlaybackFinished()
+            assertEquals(AgentState.IDLE, controller.uiState.value.agentState)
+            assertEquals("Ready", controller.uiState.value.statusLabel)
+        } finally {
+            controllerScope.cancel()
+        }
+    }
 }

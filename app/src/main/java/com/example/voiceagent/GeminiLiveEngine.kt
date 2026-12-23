@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -32,6 +33,7 @@ sealed interface LiveServerEvent {
     data object Interrupted : LiveServerEvent
     data object TurnComplete : LiveServerEvent
     data class OpenAppToolCall(val callId: String, val appName: String) : LiveServerEvent
+    data class Error(val message: String) : LiveServerEvent
 }
 
 data class DiscoveredModels(
@@ -202,6 +204,11 @@ object GeminiLiveProtocol {
     fun parseServerFrame(rawJson: String): List<LiveServerEvent> {
         val out = mutableListOf<LiveServerEvent>()
         val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return out
+
+        root.optJSONObject("error")?.let { errObj ->
+            val msg = errObj.optString("message").ifBlank { errObj.toString() }
+            out += LiveServerEvent.Error(msg)
+        }
 
         if (root.has("setupComplete")) {
             out += LiveServerEvent.SetupComplete
@@ -403,6 +410,7 @@ class GeminiLiveSession(
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
     private var previousAudioMode: Int? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     @Volatile private var closedByUser = false
     @Volatile private var isModelSpeaking = false
     private var receivedOutputTranscriptThisTurn = false
@@ -573,6 +581,14 @@ class GeminiLiveSession(
                                 webSocket.send(respJson)
                             }
                         }
+
+                        is LiveServerEvent.Error -> {
+                            if (!setupAcked) {
+                                tryFallback()
+                            } else {
+                                onError(ev.message)
+                            }
+                        }
                     }
                 }
             }
@@ -599,11 +615,22 @@ class GeminiLiveSession(
 
     private fun initPlayback() {
         if (audioTrack != null) return
+        val mediaAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (am != null) {
             previousAudioMode = am.mode
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
-            routeToSpeakerIfNoHeadset(am)
+            runCatching { am.mode = AudioManager.MODE_NORMAL }
+            runCatching {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(mediaAttrs)
+                    .build()
+                audioFocusRequest = req
+                am.requestAudioFocus(req)
+            }
         }
 
         val minBuf = AudioTrack.getMinBufferSize(
@@ -613,12 +640,7 @@ class GeminiLiveSession(
         ).coerceAtLeast(4096)
 
         val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
+            .setAudioAttributes(mediaAttrs)
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setSampleRate(24_000)
@@ -629,7 +651,10 @@ class GeminiLiveSession(
             .setBufferSizeInBytes(minBuf * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-            .apply { play() }
+            .apply {
+                setVolume(AudioTrack.getMaxVolume())
+                play()
+            }
         audioTrack = track
 
         val channel = kotlinx.coroutines.channels.Channel<ByteArray>(kotlinx.coroutines.channels.Channel.UNLIMITED)
@@ -647,7 +672,7 @@ class GeminiLiveSession(
                 }
                 runCatching {
                     if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
-                    track.write(pcm, 0, pcm.size)
+                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
                 }
             }
         }
@@ -758,6 +783,8 @@ class GeminiLiveSession(
         audioTrack = null
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (am != null) {
+            audioFocusRequest?.let { req -> runCatching { am.abandonAudioFocusRequest(req) } }
+            audioFocusRequest = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching { am.clearCommunicationDevice() }
             }

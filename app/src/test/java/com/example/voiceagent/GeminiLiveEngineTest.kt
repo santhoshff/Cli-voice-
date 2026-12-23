@@ -145,6 +145,9 @@ class GeminiLiveEngineTest {
         assertEquals("Instagram", tool.appName)
 
         assertTrue(GeminiLiveProtocol.parseServerFrame("not-json").isEmpty())
+
+        val errEvents = GeminiLiveProtocol.parseServerFrame("""{"error":{"code":400,"message":"Unsupported field"}}""")
+        assertEquals("Unsupported field", errEvents.filterIsInstance<LiveServerEvent.Error>().single().message)
     }
 
     @Test

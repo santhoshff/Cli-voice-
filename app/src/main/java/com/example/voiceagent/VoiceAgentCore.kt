@@ -130,7 +130,8 @@ class ReactiveAgentController(
     var speechSink: VoiceSpeechSink? = null,
     var deviceActionHandler: ((String) -> String?)? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val clockMs: () -> Long = System::currentTimeMillis
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val alwaysSpeakReplies: Boolean = false
 ) {
     private val _events = Channel<AgentEvent>(
         capacity = 64,
@@ -416,7 +417,7 @@ class ReactiveAgentController(
         activeStreamJob?.cancel()
         speechSink?.stopNow()
         val streamId = ++activeStreamId
-        val speakAloud = _uiState.value.isLiveMode
+        val speakAloud = alwaysSpeakReplies || _uiState.value.isLiveMode
         awaitingSpeechPlayback = speakAloud
         val historySnapshot = conversationHistory.toList()
 
@@ -470,7 +471,7 @@ class ReactiveAgentController(
         activeStreamJob?.cancel()
         speechSink?.stopNow()
         val streamId = ++activeStreamId
-        val speakAloud = _uiState.value.isLiveMode
+        val speakAloud = alwaysSpeakReplies || _uiState.value.isLiveMode
         awaitingSpeechPlayback = speakAloud
         _uiState.update {
             it.copy(

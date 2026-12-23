@@ -323,6 +323,14 @@ class ClauseStreamingTts(
             mainHandler.post {
                 ready = true
                 runCatching { tts.language = Locale.getDefault() }
+                runCatching {
+                    tts.setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                }
                 applyPreset(activePreset)
                 pendingPreview?.let { preview ->
                     pendingPreview = null
@@ -362,7 +370,8 @@ class ClauseStreamingTts(
             return
         }
         val id = UUID.randomUUID().toString()
-        tts.speak(preset.sampleLine, TextToSpeech.QUEUE_FLUSH, null, id)
+        val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+        tts.speak(preset.sampleLine, TextToSpeech.QUEUE_FLUSH, params, id)
     }
 
     private fun applyPreset(preset: VoicePreset) {
@@ -436,7 +445,8 @@ class ClauseStreamingTts(
         if (!ready) return
         val id = UUID.randomUUID().toString()
         lastQueuedId = id
-        tts.speak(clause, TextToSpeech.QUEUE_ADD, null, id)
+        val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+        tts.speak(clause, TextToSpeech.QUEUE_ADD, params, id)
     }
 
     private fun findSentenceBoundary(text: String): Int {

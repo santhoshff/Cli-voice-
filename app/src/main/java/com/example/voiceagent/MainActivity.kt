@@ -45,7 +45,8 @@ private fun VoiceAgentRoot() {
     val controller = remember(scope, settingsStore) {
         ReactiveAgentController(
             scope = scope,
-            modelGateway = ConfigurableModelGateway(settingsStore)
+            modelGateway = ConfigurableModelGateway(settingsStore),
+            alwaysSpeakReplies = true
         )
     }
 
