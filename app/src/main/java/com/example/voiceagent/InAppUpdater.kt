@@ -82,7 +82,7 @@ object InAppUpdater {
             val req = Request.Builder()
                 .url(releaseApiUrl)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "CliVoice-Android")
+                .header("User-Agent", "LunaAI-Android")
                 .get()
                 .build()
 
@@ -111,7 +111,7 @@ object InAppUpdater {
 
             val req = Request.Builder()
                 .url(apkUrl)
-                .header("User-Agent", "CliVoice-Android")
+                .header("User-Agent", "LunaAI-Android")
                 .get()
                 .build()
 

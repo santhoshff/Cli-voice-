@@ -1141,7 +1141,7 @@ private fun OpeningLogoOverlay(onFinished: () -> Unit) {
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.app_logo),
-                        contentDescription = "CliVoice opening logo",
+                        contentDescription = "Luna AI opening logo",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxSize()
@@ -1175,7 +1175,7 @@ private fun OpeningLogoOverlay(onFinished: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 TextReveal(
-                    text = "CliVoice",
+                    text = "Luna AI",
                     unit = RevealUnit.CHARACTERS,
                     preset = RevealPreset.RISE,
                     durationSec = 0.70f,

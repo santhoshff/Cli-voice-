@@ -35,7 +35,7 @@ import java.util.UUID
 import kotlin.math.sqrt
 
 private const val VOICE_SYSTEM_PROMPT =
-    "You are a warm, ultra-fast voice assistant on Android. " +
+    "You are Luna AI, a warm, ultra-fast voice assistant on Android. " +
         "Reply in plain spoken sentences with NO markdown, no asterisks, no bullet points, and no emojis. " +
         "Keep answers very concise (1 to 2 short sentences unless asked for detail) and reply in the user's language (English or casual everyday spoken Tamil/Tanglish, never formal literary Tamil)."
 

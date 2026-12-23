@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "CliVoice"
+rootProject.name = "LunaAI"
 include(":app")

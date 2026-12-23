@@ -39,10 +39,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v1.0.${{ github.run_number }}"
-          APK="app/build/outputs/apk/debug/cli-voice-${TAG}.apk"
+          APK="app/build/outputs/apk/debug/luna-ai-${TAG}.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "$APK"
           gh release create "$TAG" "$APK" \
-            --title "CliVoice ${TAG}" \
+            --title "Luna AI ${TAG}" \
             --notes "Automated OTA build #${{ github.run_number }} (${{ github.sha }})" \
             --latest
 
