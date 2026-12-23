@@ -84,6 +84,7 @@ data class AgentUiState(
     val isStreaming: Boolean = false,
     val isDictating: Boolean = false,
     val isLiveMode: Boolean = false,
+    val reasoningLines: List<String> = emptyList(),
     val latestCard: CanvasCard? = null
 )
 
@@ -364,7 +365,8 @@ class ReactiveAgentController(
                 statusLabel = "Speaking",
                 orbLevel = event.rms.coerceIn(0f, 0.25f),
                 streamedReply = it.streamedReply + event.token,
-                isStreaming = true
+                isStreaming = true,
+                reasoningLines = emptyList()
             )
         }
     }
@@ -400,7 +402,8 @@ class ReactiveAgentController(
                 agentState = if (it.isLiveMode) AgentState.LISTENING else AgentState.IDLE,
                 statusLabel = if (it.isLiveMode) "Listening" else "Ready",
                 orbLevel = 0f,
-                isStreaming = false
+                isStreaming = false,
+                reasoningLines = emptyList()
             )
         }
     }
@@ -419,7 +422,13 @@ class ReactiveAgentController(
                 statusLabel = "Thinking",
                 orbLevel = 0.03f,
                 streamedReply = "",
-                isStreaming = true
+                isStreaming = true,
+                reasoningLines = listOf(
+                    "Reading recent conversation context (${historySnapshot.size} turns)…",
+                    "Checking intent & local app actions…",
+                    "Opening pooled SSE stream to model…",
+                    "Preparing spoken response tokens…"
+                )
             )
         }
 
@@ -732,7 +741,7 @@ fun CallScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (ui.userTranscript.isBlank() && ui.streamedReply.isBlank() && ui.latestCard == null) {
+                if (ui.userTranscript.isBlank() && ui.streamedReply.isBlank() && ui.latestCard == null && ui.agentState != AgentState.THINKING) {
                     TextReveal(
                         text = if (llmConfig.apiKey.isBlank()) {
                             "Tap the logo to connect your API key."
@@ -753,6 +762,26 @@ fun CallScreen(
                         color = Color.White.copy(alpha = 0.52f),
                         style = MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = ui.agentState == AgentState.THINKING && ui.streamedReply.isBlank(),
+                    enter = fadeIn(tween(TransitionMotionTokens.DURATION_FAST_MS, easing = TransitionMotionTokens.EaseSmoothOut)),
+                    exit = fadeOut(tween(TransitionMotionTokens.DURATION_QUICK_MS))
+                ) {
+                    ReasoningStream(
+                        lines = ui.reasoningLines.ifEmpty {
+                            listOf(
+                                "Connecting low-latency audio stream…",
+                                "Filtering near-field speech & context…",
+                                "Routing intent to voice model…",
+                                "Preparing spoken response…"
+                            )
+                        },
+                        viewportHeight = 96.dp,
+                        cardColor = glassFill,
+                        borderColor = glassBorder
                     )
                 }
 
