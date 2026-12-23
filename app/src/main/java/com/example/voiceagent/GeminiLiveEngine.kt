@@ -38,10 +38,12 @@ sealed interface LiveServerEvent {
 
 data class DiscoveredModels(
     val liveAudioModels: List<String>,
-    val textModels: List<String>
+    val textModels: List<String>,
+    val ttsModels: List<String> = emptyList()
 ) {
     val bestLiveModel: String? get() = liveAudioModels.firstOrNull()
     val bestTextModel: String? get() = textModels.firstOrNull()
+    val bestTtsModel: String? get() = ttsModels.firstOrNull()
 }
 
 /**
@@ -49,9 +51,10 @@ data class DiscoveredModels(
  */
 object GeminiLiveProtocol {
     const val LIVE_SYSTEM_PROMPT =
-        "You are Luna AI, a warm, ultra-responsive voice assistant on Android. " +
-            "Speak naturally in 1 or 2 crisp spoken sentences with NO markdown or formatting. " +
-            "Reply in the user's language (English or casual everyday spoken Tamil/Tanglish — never stiff formal literary Tamil). " +
+        "You are Luna AI, a warm, empathetic, ultra-natural voice companion on Android. " +
+            "Sound like a real person talking over voice — use natural contractions, relaxed phrasing, and warm conversational rhythm, never stiff or scripted. " +
+            "Keep replies concise (1 or 2 crisp sentences unless asked for more) with NO markdown or formatting. " +
+            "Match the user's language (natural English or casual everyday spoken Tamil/Tanglish — never stiff formal literary Tamil). " +
             "If the user asks to open an installed app like Instagram or YouTube, call open_app immediately."
 
     val FALLBACK_LIVE_MODELS = listOf(
@@ -324,6 +327,7 @@ object ModelDiscoveryService {
 
         val live = mutableListOf<String>()
         val text = mutableListOf<String>()
+        val tts = mutableListOf<String>()
 
         for (i in 0 until models.length()) {
             val m = models.optJSONObject(i) ?: continue
@@ -339,6 +343,9 @@ object ModelDiscoveryService {
                 }
             }
             if (supportsBidi) live += shortName
+            if (supportsGen && shortName.contains("tts", ignoreCase = true)) {
+                tts += shortName
+            }
             if (supportsGen && shortName.contains("flash", ignoreCase = true) && !shortName.contains("tts", ignoreCase = true)) {
                 text += shortName
             }
@@ -353,7 +360,11 @@ object ModelDiscoveryService {
             compareByDescending<String> { it.contains("flash-lite", ignoreCase = true) }
                 .thenByDescending { it }
         )
-        return DiscoveredModels(sortedLive, sortedText)
+        val sortedTts = tts.sortedWith(
+            compareByDescending<String> { it.contains("flash", ignoreCase = true) }
+                .thenByDescending { it }
+        )
+        return DiscoveredModels(sortedLive, sortedText, sortedTts)
     }
 
     suspend fun discoverModels(

@@ -124,7 +124,11 @@ private fun VoiceAgentRoot() {
     }
 
     val tts = remember(context, scope) {
-        ClauseStreamingTts(context) {
+        HybridNeuralSpeechSink(
+            context = context,
+            scope = scope,
+            config = llmConfig
+        ) {
             controller.onSpeechPlaybackFinished()
             val usingGeminiLive = llmConfig.provider == LlmProvider.GEMINI && llmConfig.apiKey.isNotBlank()
             if (!usingGeminiLive && controller.uiState.value.isLiveMode) {
@@ -167,8 +171,8 @@ private fun VoiceAgentRoot() {
         checkUpdates(showUpToDateMessage = false)
     }
 
-    LaunchedEffect(tts, llmConfig.voicePreset) {
-        tts.setVoicePreset(llmConfig.voicePreset)
+    LaunchedEffect(tts, llmConfig) {
+        tts.updateConfig(llmConfig)
     }
 
     LaunchedEffect(llmConfig.provider, llmConfig.apiKey, llmConfig.baseUrl) {

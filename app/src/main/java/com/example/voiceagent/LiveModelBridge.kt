@@ -35,9 +35,9 @@ import java.util.UUID
 import kotlin.math.sqrt
 
 private const val VOICE_SYSTEM_PROMPT =
-    "You are Luna AI, a warm, ultra-fast voice assistant on Android. " +
-        "Reply in plain spoken sentences with NO markdown, no asterisks, no bullet points, and no emojis. " +
-        "Keep answers very concise (1 to 2 short sentences unless asked for detail) and reply in the user's language (English or casual everyday spoken Tamil/Tanglish, never formal literary Tamil)."
+    "You are Luna AI, a warm, natural voice companion on Android. " +
+        "Sound like a real human speaking aloud — use contractions, relaxed phrasing, and natural punctuation, with NO markdown, asterisks, bullet points, or emojis. " +
+        "Keep answers concise (1 to 2 short sentences unless asked for detail) and match the user's language (natural English or casual everyday spoken Tamil/Tanglish, never formal literary Tamil)."
 
 enum class VoicePreset(
     val displayName: String,
@@ -47,12 +47,12 @@ enum class VoicePreset(
     val speechRate: Float,
     val sampleLine: String
 ) {
-    NOVA("Nova", "Female • Warm", true, 1.03f, 1.00f, "Hi Sandy, I'm Nova."),
-    ARIA("Aria", "Female • Bright", true, 1.08f, 1.03f, "Hi Sandy, I'm Aria."),
-    MEERA("Meera", "Female • Calm", true, 1.00f, 0.96f, "Hi Sandy, I'm Meera."),
-    ORION("Orion", "Male • Deep", false, 0.92f, 0.97f, "Hi Sandy, I'm Orion."),
-    ATLAS("Atlas", "Male • Crisp", false, 0.97f, 1.02f, "Hi Sandy, I'm Atlas."),
-    KAVIN("Kavin", "Male • Calm", false, 0.94f, 0.95f, "Hi Sandy, I'm Kavin.")
+    NOVA("Nova", "Female • Warm", true, 1.03f, 1.00f, "Hey Sandy, I'm Nova — ready whenever you are."),
+    ARIA("Aria", "Female • Bright", true, 1.08f, 1.03f, "Hey there, I'm Aria! What are we building today?"),
+    MEERA("Meera", "Female • Calm", true, 1.00f, 0.96f, "Hi Sandy, I'm Meera. I'm listening."),
+    ORION("Orion", "Male • Deep", false, 0.92f, 0.97f, "Hey Sandy, Orion here — let's get right to it."),
+    ATLAS("Atlas", "Male • Crisp", false, 0.97f, 1.02f, "Hi Sandy, I'm Atlas, good to talk with you."),
+    KAVIN("Kavin", "Male • Calm", false, 0.94f, 0.95f, "Hey Sandy, I'm Kavin — tell me what you need.")
 }
 
 enum class LlmProvider(val displayName: String, val defaultBaseUrl: String, val defaultModel: String) {
@@ -372,6 +372,17 @@ class ClauseStreamingTts(
         val id = UUID.randomUUID().toString()
         val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
         tts.speak(preset.sampleLine, TextToSpeech.QUEUE_FLUSH, params, id)
+    }
+
+    @Synchronized
+    fun previewOnlySentence(text: String, preset: VoicePreset) {
+        if (!ready || text.isBlank()) return
+        setVoicePreset(preset)
+        streamEnded = false
+        val id = UUID.randomUUID().toString()
+        lastQueuedId = id
+        val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f) }
+        tts.speak(text, TextToSpeech.QUEUE_ADD, params, id)
     }
 
     private fun applyPreset(preset: VoicePreset) {
