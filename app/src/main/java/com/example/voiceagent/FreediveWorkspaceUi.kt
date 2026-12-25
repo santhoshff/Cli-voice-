@@ -50,49 +50,18 @@ fun WorkspaceModePill(
     onSelect: (WorkspaceMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        shape = CircleShape,
-        color = Color.White.copy(alpha = 0.08f),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-        modifier = modifier
-    ) {
-        Row(
-            modifier = Modifier.padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            WorkspaceMode.entries.forEach { item ->
-                val selected = item == mode
-                val bg = if (selected) Color(0xFF2B5CFF).copy(alpha = 0.88f) else Color.Transparent
-                Surface(
-                    shape = CircleShape,
-                    color = bg,
-                    modifier = Modifier.clickable(role = Role.Tab) { onSelect(item) }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        if (item == WorkspaceMode.WATCH) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(if (accessibilityConnected) Color(0xFF4ADE80) else Color(0xFFFBBF24))
-                            )
-                        }
-                        Text(
-                            text = item.label,
-                            color = Color.White.copy(alpha = if (selected) 1f else 0.72f),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                        )
-                    }
-                }
-            }
-        }
-    }
+    LiquidGlassTabBar(
+        items = WorkspaceMode.entries,
+        selectedItem = mode,
+        itemLabel = { it.label },
+        itemDotColor = { item ->
+            if (item == WorkspaceMode.WATCH) {
+                if (accessibilityConnected) Color(0xFF4ADE80) else Color(0xFFFBBF24)
+            } else null
+        },
+        onSelect = onSelect,
+        modifier = modifier.width(198.dp)
+    )
 }
 
 @Composable
@@ -108,62 +77,64 @@ fun StepTimelineCard(
     var expanded by remember(isRunning) { mutableStateOf(isRunning) }
     if (steps.isEmpty() && !isRunning) return
 
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = Color.White.copy(alpha = 0.07f),
-        border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = if (isRunning) 0.55f else 0.22f)),
+    LiquidGlassMorphCard(
+        visibleKey = isRunning to steps.firstOrNull().orEmpty(),
+        cornerRadius = 18.dp,
+        tintColor = if (isRunning) Color(0xFF0EA5E9) else Color(0xFF1E293B),
+        tintAlpha = if (isRunning) 0.16f else 0.24f,
+        borderAlpha = if (isRunning) 0.48f else 0.22f,
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                val durText = if (durationMs > 0L) " • ${String.format(Locale.US, "%.1fs", durationMs / 1000f)}" else ""
-                Text(
-                    text = if (isRunning) {
-                        if (isPaused) "Paused (${steps.size} steps)" else "Watching & acting (${steps.size} steps)…"
-                    } else {
-                        "See steps (${steps.size})$durText"
-                    },
-                    color = Color(0xFF7DD3FC),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { expanded = !expanded }
-                )
-                if (isRunning) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(
-                            onClick = onTogglePause,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Text(if (isPaused) "Resume" else "Pause", color = Color.White, style = MaterialTheme.typography.labelSmall)
-                        }
-                        TextButton(
-                            onClick = onStop,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Text("Stop", color = Color(0xFFFF6B6B), style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            val durText = if (durationMs > 0L) " • ${String.format(Locale.US, "%.1fs", durationMs / 1000f)}" else ""
+            Text(
+                text = if (isRunning) {
+                    if (isPaused) "Paused (${steps.size} steps)" else "Watching & acting (${steps.size} steps)…"
                 } else {
-                    Text(
-                        text = if (expanded) "Hide" else "Show",
-                        color = Color.White.copy(alpha = 0.65f),
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.clickable { expanded = !expanded }
-                    )
+                    "See steps (${steps.size})$durText"
+                },
+                color = Color(0xFF7DD3FC),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { expanded = !expanded }
+            )
+            if (isRunning) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(
+                        onClick = onTogglePause,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(if (isPaused) "Resume" else "Pause", color = Color.White, style = MaterialTheme.typography.labelSmall)
+                    }
+                    TextButton(
+                        onClick = onStop,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Stop", color = Color(0xFFFF6B6B), style = MaterialTheme.typography.labelSmall)
+                    }
                 }
+            } else {
+                Text(
+                    text = if (expanded) "Hide" else "Show",
+                    color = Color.White.copy(alpha = 0.65f),
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.clickable { expanded = !expanded }
+                )
             }
-            AnimatedVisibility(visible = expanded && steps.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    steps.forEachIndexed { idx, s ->
+        }
+        AnimatedVisibility(visible = expanded && steps.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                steps.forEachIndexed { idx, s ->
+                    LiquidGlassStaggerItem(index = idx, triggerKey = steps.size) {
                         Text(
                             text = "${idx + 1}. $s",
-                            color = Color.White.copy(alpha = 0.82f),
+                            color = Color.White.copy(alpha = 0.86f),
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -182,35 +153,37 @@ fun EmailDraftActionCard(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xFF121827),
-        border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.45f)),
+    val effects = LocalLiquidGlassEffects.current
+    LiquidGlassMorphCard(
+        visibleKey = "$subject:$body",
+        cornerRadius = 18.dp,
+        tintColor = Color(0xFF0EA5E9),
+        tintAlpha = 0.16f,
+        borderAlpha = 0.42f,
+        triggerGatherOnAppear = true,
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("Email Draft (Recipient Blank)", color = Color(0xFF38BDF8), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                Text("×", color = Color.White.copy(alpha = 0.6f), modifier = Modifier.clickable { onDismiss() }.padding(4.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Email Draft (Recipient Blank)", color = Color(0xFF38BDF8), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            Text("×", color = Color.White.copy(alpha = 0.6f), modifier = Modifier.clickable { onDismiss() }.padding(4.dp))
+        }
+        Text("Subject: $subject", color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Text(body, color = Color.White.copy(alpha = 0.84f), style = MaterialTheme.typography.bodySmall)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString("Subject: $subject\n\n$body"))
+                    effects?.showToast("Draft Copied", "Ready to paste in any mail app.", Color(0xFF38BDF8))
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Copy Draft")
             }
-            Text("Subject: $subject", color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Text(body, color = Color.White.copy(alpha = 0.82f), style = MaterialTheme.typography.bodySmall)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString("Subject: $subject\n\n$body"))
-                        Toast.makeText(context, "Draft copied to clipboard", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Copy Draft")
-                }
-                Button(
-                    onClick = { PhoneToolsEngine.launchEmailIntent(context, subject, body) },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Open in Mail")
-                }
+            Button(
+                onClick = { PhoneToolsEngine.launchEmailIntent(context, subject, body) },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Open in Mail")
             }
         }
     }
@@ -239,25 +212,26 @@ fun CountdownTimerCard(
     val formatted = if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
     else String.format(Locale.US, "%02d:%02d", m, s)
 
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xFF121827),
-        border = BorderStroke(1.dp, if (remaining == 0) Color(0xFF4ADE80) else Color(0xFF22D3EE).copy(alpha = 0.45f)),
+    LiquidGlassMorphCard(
+        visibleKey = totalSeconds,
+        cornerRadius = 18.dp,
+        tintColor = if (remaining == 0) Color(0xFF22C55E) else Color(0xFF22D3EE),
+        tintAlpha = 0.16f,
+        borderAlpha = 0.45f,
+        triggerGatherOnAppear = true,
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(if (remaining == 0) "Time's up!" else "Countdown Timer", color = Color(0xFF22D3EE), style = MaterialTheme.typography.labelMedium)
-                Text("×", color = Color.White.copy(alpha = 0.6f), modifier = Modifier.clickable { onDismiss() }.padding(4.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(if (remaining == 0) "Time's up!" else "Countdown Timer", color = Color(0xFF22D3EE), style = MaterialTheme.typography.labelMedium)
+            Text("×", color = Color.White.copy(alpha = 0.6f), modifier = Modifier.clickable { onDismiss() }.padding(4.dp))
+        }
+        Text(formatted, color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { running = !running }, modifier = Modifier.weight(1f)) {
+                Text(if (running) "Pause" else "Resume")
             }
-            Text(formatted, color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { running = !running }, modifier = Modifier.weight(1f)) {
-                    Text(if (running) "Pause" else "Resume")
-                }
-                Button(onClick = { PhoneToolsEngine.launchSystemTimerIntent(context, totalSeconds, "Luna Timer") }, modifier = Modifier.weight(1f)) {
-                    Text("Clock App")
-                }
+            Button(onClick = { PhoneToolsEngine.launchSystemTimerIntent(context, totalSeconds, "Luna Timer") }, modifier = Modifier.weight(1f)) {
+                Text("Clock App")
             }
         }
     }
@@ -271,54 +245,56 @@ fun InkSketchCard(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xFF0B0F1A),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+    val effects = LocalLiquidGlassEffects.current
+    LiquidGlassMorphCard(
+        visibleKey = strokes.hashCode(),
+        cornerRadius = 18.dp,
+        tintColor = Color(0xFF0F172A),
+        tintAlpha = 0.45f,
+        borderAlpha = 0.25f,
+        triggerGatherOnAppear = true,
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(title, color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Save PNG",
-                        color = Color(0xFF22D3EE),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clickable {
-                            val ok = saveStrokesPng(context, strokes)
-                            Toast.makeText(
-                                context,
-                                if (ok) "Saved to Pictures/Luna AI" else "Could not save PNG",
-                                Toast.LENGTH_SHORT
-                            ).show()
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(title, color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Save PNG",
+                    color = Color(0xFF22D3EE),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable {
+                        val ok = saveStrokesPng(context, strokes)
+                        if (ok) {
+                            effects?.showToast("Sketch Saved", "Saved to Pictures/Luna AI", Color(0xFF4ADE80))
+                        } else {
+                            Toast.makeText(context, "Could not save PNG", Toast.LENGTH_SHORT).show()
                         }
-                    )
-                    Text("×", color = Color.White.copy(alpha = 0.65f), modifier = Modifier.clickable { onDismiss() }.padding(4.dp))
-                }
-            }
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(220.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF070A12))
-            ) {
-                strokes.forEach { stroke ->
-                    val colorInt = InkStroke.PALETTE.getOrElse(stroke.colorIndex) { 0xFFFFFFFF.toInt() }
-                    val path = Path()
-                    stroke.points.forEachIndexed { idx, (px, py) ->
-                        val x = (px / 100f) * size.width
-                        val y = (py / 100f) * size.height
-                        if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
                     }
-                    drawPath(
-                        path = path,
-                        color = Color(colorInt),
-                        style = Stroke(width = stroke.width * 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                    )
+                )
+                Text("×", color = Color.White.copy(alpha = 0.65f), modifier = Modifier.clickable { onDismiss() }.padding(4.dp))
+            }
+        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(220.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF070A12))
+        ) {
+            strokes.forEach { stroke ->
+                val colorInt = InkStroke.PALETTE.getOrElse(stroke.colorIndex) { 0xFFFFFFFF.toInt() }
+                val path = Path()
+                stroke.points.forEachIndexed { idx, (px, py) ->
+                    val x = (px / 100f) * size.width
+                    val y = (py / 100f) * size.height
+                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
                 }
+                drawPath(
+                    path = path,
+                    color = Color(colorInt),
+                    style = Stroke(width = stroke.width * 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
             }
         }
     }
@@ -489,16 +465,24 @@ private fun WorkspaceMenuRow(
     accentColor: Color,
     onClick: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = Color.White.copy(alpha = 0.06f),
-        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
-        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .liquidGlassInteractive(
+                cornerRadius = 14.dp,
+                tintColor = accentColor,
+                tintAlpha = 0.08f,
+                borderAlpha = 0.34f,
+                enablePull = true,
+                enableSwell = true
+            )
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, color = Color.White.copy(alpha = 0.65f), style = MaterialTheme.typography.labelSmall)
-        }
+        Text(title, color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+        Text(subtitle, color = Color.White.copy(alpha = 0.65f), style = MaterialTheme.typography.labelSmall)
     }
 }
 
@@ -806,23 +790,36 @@ fun QuickToolsCatalogDialog(
                     color = Color.White.copy(alpha = 0.7f),
                     style = MaterialTheme.typography.labelSmall
                 )
+                var itemIndex = 0
                 examples.forEach { (category, cmds) ->
                     Text(category, color = Color(0xFF22D3EE), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                     cmds.forEach { cmd ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.White.copy(alpha = 0.06f),
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                onDismiss()
-                                onRunCommand(cmd)
+                        val idx = itemIndex++
+                        LiquidGlassStaggerItem(index = idx) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .liquidGlassInteractive(
+                                        cornerRadius = 10.dp,
+                                        tintColor = Color.White,
+                                        tintAlpha = 0.06f,
+                                        borderAlpha = 0.16f,
+                                        enablePull = true,
+                                        enableSwell = true
+                                    )
+                                    .clickable {
+                                        onDismiss()
+                                        onRunCommand(cmd)
+                                    }
+                            ) {
+                                Text(
+                                    text = cmd,
+                                    color = Color.White.copy(alpha = 0.92f),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                )
                             }
-                        ) {
-                            Text(
-                                text = cmd,
-                                color = Color.White.copy(alpha = 0.92f),
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                            )
                         }
                     }
                 }

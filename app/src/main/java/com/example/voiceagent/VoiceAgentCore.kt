@@ -765,7 +765,14 @@ fun AppLogoBadge(
             modifier = Modifier
                 .size(36.dp)
                 .clip(shape)
-                .border(1.dp, Color.White.copy(alpha = 0.18f), shape)
+                .liquidGlassInteractive(
+                    cornerRadius = 10.dp,
+                    tintColor = Color.White,
+                    tintAlpha = 0.06f,
+                    borderAlpha = 0.24f,
+                    enablePull = true,
+                    enableSwell = true
+                )
                 .clickable(role = Role.Button, onClick = onClick)
         ) {
             val bmp = remoteBitmap
@@ -848,7 +855,10 @@ fun CallScreen(
     val glassFill = Color.White.copy(alpha = 0.08f)
     val glassBorder = Color.White.copy(alpha = 0.14f)
 
-    Box(
+    val glassEffects = remember { LiquidGlassEffectsController() }
+
+    LiquidGlassGatherSweepContainer(
+        controller = glassEffects,
         modifier = modifier
             .fillMaxSize()
             .background(
@@ -896,10 +906,12 @@ fun CallScreen(
                             availableUpdate != null -> "v${availableUpdate.versionName}"
                             else -> ""
                         }
-                        Surface(
-                            shape = CircleShape,
-                            color = Color(0xFF22D3EE).copy(alpha = 0.18f),
-                            border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = 0.55f)),
+                        LiquidGlassBox(
+                            cornerRadius = 18.dp,
+                            tintColor = Color(0xFF22D3EE),
+                            tintAlpha = 0.22f,
+                            borderAlpha = 0.55f,
+                            pulseKey = badgeText,
                             modifier = Modifier.clickable(
                                 enabled = updateProgress == null,
                                 role = Role.Button,
@@ -916,17 +928,16 @@ fun CallScreen(
                         }
                     }
 
-                    Surface(
-                        shape = CircleShape,
-                        color = glassFill,
-                        border = BorderStroke(1.dp, glassBorder),
+                    LiquidGlassBox(
+                        cornerRadius = 19.dp,
+                        tintColor = Color.White,
+                        tintAlpha = 0.08f,
+                        borderAlpha = 0.20f,
                         modifier = Modifier
                             .size(38.dp)
                             .clickable(role = Role.Button) { showDrawer = true }
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text("☰", color = Color.White, fontSize = 16.sp)
-                        }
+                        Text("☰", color = Color.White, fontSize = 16.sp)
                     }
                 }
             }
@@ -942,23 +953,25 @@ fun CallScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            // Glassmorphic status pill (Ready / Listening / Thinking / Speaking)
-            Surface(
-                shape = CircleShape,
-                color = glassFill,
-                border = BorderStroke(1.dp, glassBorder)
+            // Liquid Glass status pill with letter blur-from-dark reveal + pulse swell
+            LiquidGlassBox(
+                cornerRadius = 22.dp,
+                tintColor = when (ui.agentState) {
+                    AgentState.LISTENING -> Color(0xFF4D8AFF)
+                    AgentState.THINKING -> Color(0xFFA78BFA)
+                    AgentState.SPEAKING -> Color(0xFF22D3EE)
+                    AgentState.IDLE -> Color.White
+                },
+                tintAlpha = if (ui.agentState == AgentState.IDLE) 0.08f else 0.16f,
+                borderAlpha = if (ui.agentState == AgentState.IDLE) 0.18f else 0.36f,
+                pulseKey = ui.statusLabel
             ) {
-                AnimatedContent(
-                    targetState = ui.statusLabel,
-                    transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(180)) },
-                    label = "statusPill"
-                ) { label ->
-                    Text(
-                        text = label,
-                        color = Color.White.copy(alpha = 0.92f),
-                        style = MaterialTheme.typography.labelLarge,
+                Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 7.dp)) {
+                    LiquidGlassLetterReveal(
+                        text = ui.statusLabel,
+                        color = Color.White.copy(alpha = 0.94f),
                         fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                        fontSize = 14.sp
                     )
                 }
             }
@@ -975,19 +988,23 @@ fun CallScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 pendingConfirmation?.let { confirm ->
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = Color(0xFF172033),
-                        border = BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.65f)),
+                    LiquidGlassMorphCard(
+                        visibleKey = confirm.description,
+                        cornerRadius = 18.dp,
+                        tintColor = Color(0xFFFBBF24),
+                        tintAlpha = 0.16f,
+                        borderAlpha = 0.55f,
+                        triggerGatherOnAppear = true,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(confirm.title, color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                            Text(confirm.description, color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = confirm.onCancel, modifier = Modifier.weight(1f)) { Text("Stop") }
-                                Button(onClick = confirm.onConfirm, modifier = Modifier.weight(1f)) { Text("Confirm Step") }
-                            }
+                        Text(confirm.title, color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                        Text(confirm.description, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                        LiquidGlassSlideToConfirm(
+                            label = "Slide to confirm step",
+                            onConfirm = confirm.onConfirm
+                        )
+                        TextButton(onClick = confirm.onCancel, modifier = Modifier.align(Alignment.End)) {
+                            Text("Cancel", color = Color(0xFFFF6B6B))
                         }
                     }
                 }
@@ -1094,89 +1111,141 @@ fun CallScreen(
                 }
 
                 ui.latestCard?.let { card ->
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = glassFill,
-                        border = BorderStroke(1.dp, glassBorder),
+                    LiquidGlassMorphCard(
+                        visibleKey = card.id,
+                        cornerRadius = 18.dp,
+                        tintColor = Color(0xFF1E293B),
+                        tintAlpha = 0.30f,
+                        borderAlpha = 0.24f,
+                        triggerGatherOnAppear = true,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            TextReveal(
-                                text = card.title,
-                                preset = RevealPreset.RISE,
-                                trigger = card.id,
-                                color = Color.White,
-                                textStyle = MaterialTheme.typography.titleSmall
-                            )
+                        TextReveal(
+                            text = card.title,
+                            preset = RevealPreset.RISE,
+                            trigger = card.id,
+                            color = Color.White,
+                            textStyle = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = card.body,
+                            color = Color.White.copy(alpha = 0.76f),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+            }
+
+            // Liquid Glass bottom bar with Gooey Cohesion cluster (Send/Stop + Mic + Live Sparkle)
+            LiquidGlassBox(
+                cornerRadius = 30.dp,
+                tintColor = if (ui.isLiveMode) Color(0xFF22D3EE) else Color.White,
+                tintAlpha = if (ui.isLiveMode) 0.11f else 0.08f,
+                borderAlpha = if (ui.isLiveMode) 0.34f else 0.18f,
+                enablePull = false,
+                enableSwell = false,
+                pulseKey = ui.isLiveMode,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    TextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        modifier = Modifier.weight(1f),
+                        placeholder = {
                             Text(
-                                text = card.body,
-                                color = Color.White.copy(alpha = 0.72f),
-                                style = MaterialTheme.typography.bodyMedium
+                                if (controlPrefs.workspaceMode == WorkspaceMode.WATCH) "Ask Luna or control apps…" else "Talk or type…",
+                                color = Color.White.copy(alpha = 0.45f)
+                            )
+                        },
+                        singleLine = true,
+                        colors = TextFieldDefaults.colors(
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        )
+                    )
+
+                    if (draft.isNotBlank()) {
+                        LiquidGlassBox(
+                            cornerRadius = 18.dp,
+                            tintColor = Color(0xFF2B5CFF),
+                            tintAlpha = 0.45f,
+                            borderAlpha = 0.45f,
+                            modifier = Modifier.clickable(role = Role.Button) {
+                                glassEffects.triggerGather(accent = Color(0xFF38BDF8))
+                                controller.submitVoiceOrText(draft)
+                                draft = ""
+                            }
+                        ) {
+                            Text(
+                                "Send",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                        }
+                    } else if (runnerRunning || (!ui.isLiveMode && (ui.agentState == AgentState.THINKING || ui.agentState == AgentState.SPEAKING))) {
+                        LiquidGlassBox(
+                            cornerRadius = 18.dp,
+                            tintColor = Color(0xFFEF4444),
+                            tintAlpha = 0.35f,
+                            borderAlpha = 0.45f,
+                            modifier = Modifier.clickable(role = Role.Button) {
+                                agentRunner?.stopNow()
+                                controller.interruptAndCancel()
+                            }
+                        ) {
+                            Text(
+                                "Stop",
+                                color = Color(0xFFFF8A8A),
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                             )
                         }
                     }
-                }
-            }
 
-            // Glassmorphic bottom bar with Mic + Live Voice Sparkle controls
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(30.dp))
-                    .background(glassFill)
-                    .border(1.dp, glassBorder, RoundedCornerShape(30.dp))
-                    .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                TextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    modifier = Modifier.weight(1f),
-                    placeholder = {
-                        Text(
-                            if (controlPrefs.workspaceMode == WorkspaceMode.WATCH) "Ask Luna or control apps…" else "Talk or type…",
-                            color = Color.White.copy(alpha = 0.45f)
+                    LiquidGlassGooeyCluster(
+                        showDroplet = true,
+                        liveActive = ui.isLiveMode,
+                        dropletTint = if (ui.isDictating && !ui.isLiveMode) Color(0xFF4D8AFF) else Color(0xFF334155),
+                        mainTint = Color(0xFF22D3EE)
+                    ) {
+                        MicOutlineButton(
+                            active = ui.isDictating && !ui.isLiveMode,
+                            onClick = {
+                                glassEffects.triggerGather(accent = Color(0xFF4D8AFF))
+                                onMicClick()
+                            }
                         )
-                    },
-                    singleLine = true,
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = Color.Transparent,
-                        unfocusedContainerColor = Color.Transparent,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    )
-                )
 
-                if (draft.isNotBlank()) {
-                    TextButton(onClick = {
-                        controller.submitVoiceOrText(draft)
-                        draft = ""
-                    }) {
-                        Text("Send", color = Color.White)
-                    }
-                } else if (runnerRunning || (!ui.isLiveMode && (ui.agentState == AgentState.THINKING || ui.agentState == AgentState.SPEAKING))) {
-                    TextButton(onClick = {
-                        agentRunner?.stopNow()
-                        controller.interruptAndCancel()
-                    }) {
-                        Text("Stop", color = Color(0xFFFF6B6B))
+                        LiveVoiceSparkleButton(
+                            active = ui.isLiveMode,
+                            onClick = {
+                                glassEffects.triggerSweep(accent = Color(0xFF22D3EE))
+                                onLiveToggle()
+                            }
+                        )
                     }
                 }
-
-                MicOutlineButton(
-                    active = ui.isDictating && !ui.isLiveMode,
-                    onClick = onMicClick
-                )
-
-                LiveVoiceSparkleButton(
-                    active = ui.isLiveMode,
-                    onClick = onLiveToggle
-                )
             }
         }
+
+        LiquidGlassToasterHost(
+            controller = glassEffects,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 60.dp)
+        )
 
         if (showDrawer) {
             WorkspaceDrawerDialog(
@@ -1186,6 +1255,7 @@ fun CallScreen(
                 onNewChat = { temp ->
                     historyStore?.startNewChat(temporary = temp)
                     controller.clearDisplayState()
+                    glassEffects.showToast("New Conversation", if (temp) "Temporary chat active" else "Started fresh", Color(0xFF38BDF8))
                 },
                 onSelectThread = { id ->
                     historyStore?.selectThread(id)
@@ -1242,6 +1312,7 @@ fun CallScreen(
                 onSave = { updated ->
                     onSaveLlmConfig(updated)
                     showSettings = false
+                    glassEffects.showToast("Settings Saved", "${updated.provider.displayName} • ${updated.voicePreset.displayName}", Color(0xFF22D3EE))
                 },
                 availableUpdate = availableUpdate,
                 updateProgress = updateProgress,
@@ -1572,12 +1643,16 @@ fun LlmSettingsDialog(
                     ) {
                         rowProviders.forEach { p ->
                             val selected = p == provider
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) Color(0xFF2B5CFF) else Color.White.copy(alpha = 0.08f),
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = if (selected) 0.5f else 0.14f)),
+                            Box(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .liquidGlassInteractive(
+                                        cornerRadius = 10.dp,
+                                        tintColor = if (selected) Color(0xFF2B5CFF) else Color.White,
+                                        tintAlpha = if (selected) 0.48f else 0.08f,
+                                        borderAlpha = if (selected) 0.52f else 0.14f,
+                                        pulseKey = selected
+                                    )
                                     .clickable(role = Role.Button) {
                                         if (provider != p) {
                                             if (model == provider.defaultModel) model = p.defaultModel
@@ -1585,7 +1660,8 @@ fun LlmSettingsDialog(
                                             provider = p
                                             detectStatus = null
                                         }
-                                    }
+                                    },
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = p.displayName,
@@ -1669,13 +1745,18 @@ fun LlmSettingsDialog(
                 ) {
                     quickModels.forEach { presetModel ->
                         val active = model == presetModel
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (active) Color(0xFF2B5CFF).copy(alpha = 0.35f) else Color.White.copy(alpha = 0.06f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = if (active) 0.5f else 0.12f)),
+                        Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable(role = Role.Button) { model = presetModel }
+                                .liquidGlassInteractive(
+                                    cornerRadius = 8.dp,
+                                    tintColor = if (active) Color(0xFF2B5CFF) else Color.White,
+                                    tintAlpha = if (active) 0.36f else 0.06f,
+                                    borderAlpha = if (active) 0.50f else 0.12f,
+                                    pulseKey = active
+                                )
+                                .clickable(role = Role.Button) { model = presetModel },
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = presetModel,
@@ -1709,15 +1790,16 @@ fun LlmSettingsDialog(
                     ) {
                         pair.forEach { preset ->
                             val selected = preset == voicePreset
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (selected) Color(0xFF22D3EE).copy(alpha = 0.18f) else Color.White.copy(alpha = 0.06f),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (selected) Color(0xFF22D3EE) else Color.White.copy(alpha = 0.12f)
-                                ),
+                            Box(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .liquidGlassInteractive(
+                                        cornerRadius = 12.dp,
+                                        tintColor = if (selected) Color(0xFF22D3EE) else Color.White,
+                                        tintAlpha = if (selected) 0.22f else 0.06f,
+                                        borderAlpha = if (selected) 0.65f else 0.14f,
+                                        pulseKey = selected
+                                    )
                                     .clickable(role = Role.Button) {
                                         voicePreset = preset
                                         onPreviewVoice(preset)
@@ -1831,7 +1913,15 @@ fun MicOutlineButton(
     Box(
         modifier = modifier
             .size(42.dp)
-            .clip(CircleShape)
+            .liquidGlassInteractive(
+                cornerRadius = 21.dp,
+                tintColor = if (active) Color(0xFF4D8AFF) else Color.White,
+                tintAlpha = if (active) 0.22f else 0.06f,
+                borderAlpha = if (active) 0.48f else 0.16f,
+                enablePull = true,
+                enableSwell = true,
+                pulseKey = active
+            )
             .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
@@ -1891,8 +1981,15 @@ fun LiveVoiceSparkleButton(
     Box(
         modifier = modifier
             .size(46.dp)
-            .clip(CircleShape)
-            .background(bgColor)
+            .liquidGlassInteractive(
+                cornerRadius = 23.dp,
+                tintColor = bgColor,
+                tintAlpha = 0.92f,
+                borderAlpha = if (active) 0.78f else 0.46f,
+                enablePull = true,
+                enableSwell = true,
+                pulseKey = active
+            )
             .then(
                 if (active) Modifier.border(2.dp, Color.White.copy(alpha = 0.8f), CircleShape)
                 else Modifier
