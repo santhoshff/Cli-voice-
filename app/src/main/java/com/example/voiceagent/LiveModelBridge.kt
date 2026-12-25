@@ -64,8 +64,8 @@ enum class LlmProvider(
     GEMINI(
         displayName = "Gemini",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/models",
-        defaultModel = "gemini-3.5-flash-lite",
-        suggestedModels = listOf("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash")
+        defaultModel = "gemini-2.5-flash-lite",
+        suggestedModels = listOf("gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash")
     ),
     OPENAI_COMPAT(
         displayName = "OpenAI",
@@ -125,12 +125,7 @@ class LlmSettingsStore(
         val provider = runCatching { LlmProvider.valueOf(providerName) }.getOrDefault(LlmProvider.GEMINI)
         val savedKey = prefs.getString("api_key", "") ?: ""
         val effectiveKey = savedKey.ifBlank { if (provider == LlmProvider.GEMINI) buildTimeGeminiKey else "" }
-        val rawModel = prefs.getString("model", provider.defaultModel)?.ifBlank { provider.defaultModel } ?: provider.defaultModel
-        val model = if (provider == LlmProvider.GEMINI && rawModel == "gemini-2.5-flash") {
-            "gemini-3.5-flash-lite"
-        } else {
-            rawModel
-        }
+        val model = prefs.getString("model", provider.defaultModel)?.ifBlank { provider.defaultModel } ?: provider.defaultModel
         val baseUrl = prefs.getString("base_url", provider.defaultBaseUrl)?.ifBlank { provider.defaultBaseUrl } ?: provider.defaultBaseUrl
         val voiceName = prefs.getString("voice_preset", VoicePreset.NOVA.name) ?: VoicePreset.NOVA.name
         val voicePreset = runCatching { VoicePreset.valueOf(voiceName) }.getOrDefault(VoicePreset.NOVA)
@@ -214,14 +209,13 @@ private fun extractApiErrorMessage(statusCode: Int, rawBody: String?): String {
  * Streams live text deltas from a Gemini `streamGenerateContent?alt=sse` endpoint with system prompt + history.
  */
 class GeminiSseModelGateway(
-    private val model: String = "gemini-3.5-flash-lite",
+    private val model: String = "gemini-2.5-flash-lite",
     private val apiKeyProvider: () -> String,
     private val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta/models",
     private val client: OkHttpClient = SharedHttp.client
 ) : StreamingModelGateway {
 
     override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> = flow {
-        val endpoint = "${baseUrl.trimEnd('/')}/$model:streamGenerateContent?alt=sse"
         val contents = JSONArray()
         history.forEach { turn ->
             contents.put(
@@ -250,33 +244,68 @@ class GeminiSseModelGateway(
                 .put("generationConfig", genCfg)
         }
 
-        fun executeCall(disableThinking: Boolean): okhttp3.Response {
+        val apiKey = apiKeyProvider()
+        val isGoogleCloud = baseUrl.contains("googleapis.com", ignoreCase = true)
+        val cacheKey = "${baseUrl.trimEnd('/')}:${apiKey.hashCode()}:$model"
+
+        fun executeCall(targetModel: String, disableThinking: Boolean): okhttp3.Response {
+            val endpoint = "${baseUrl.trimEnd('/')}/$targetModel:streamGenerateContent?alt=sse"
             val request = Request.Builder()
                 .url(endpoint)
-                .header("x-goog-api-key", apiKeyProvider())
+                .header("x-goog-api-key", apiKey)
                 .post(buildPayload(disableThinking).toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             return client.newCall(request).execute()
         }
 
-        var response = executeCall(disableThinking = !unsupportedThinkingModels.contains(model))
-        if (!response.isSuccessful && response.code == 400) {
-            val errBody = response.body?.string()
-            response.close()
-            if (errBody?.contains("thinking", ignoreCase = true) == true) {
-                unsupportedThinkingModels[model] = true
-                response = executeCall(disableThinking = false)
+        val candidates = linkedSetOf<String>()
+        if (isGoogleCloud) {
+            resolvedTextModels[cacheKey]?.let { candidates += it }
+        }
+        candidates += model
+        if (isGoogleCloud) {
+            ModelDiscoveryService.cachedModels(apiKey, baseUrl)?.textModels?.forEach { candidates += it }
+            candidates += "gemini-2.5-flash-lite"
+            candidates += "gemini-2.5-flash"
+            candidates += "gemini-2.0-flash"
+        }
+
+        var okResponse: okhttp3.Response? = null
+        var lastErrorMsg = "HTTP 404"
+        for (candidateModel in candidates) {
+            var response = executeCall(candidateModel, disableThinking = !unsupportedThinkingModels.contains(candidateModel))
+            if (!response.isSuccessful && response.code == 400) {
+                val errBody = response.body?.string()
+                response.close()
+                if (errBody?.contains("thinking", ignoreCase = true) == true) {
+                    unsupportedThinkingModels[candidateModel] = true
+                    response = executeCall(candidateModel, disableThinking = false)
+                } else {
+                    lastErrorMsg = extractApiErrorMessage(400, errBody)
+                    if (isGoogleCloud && (errBody?.contains("not found", ignoreCase = true) == true || errBody?.contains("not supported", ignoreCase = true) == true)) {
+                        continue
+                    }
+                    throw IllegalStateException(lastErrorMsg)
+                }
+            }
+            if (response.isSuccessful) {
+                if (isGoogleCloud) resolvedTextModels[cacheKey] = candidateModel
+                okResponse = response
+                break
             } else {
-                throw IllegalStateException(extractApiErrorMessage(400, errBody))
+                val errBody = response.body?.string()
+                val code = response.code
+                response.close()
+                lastErrorMsg = extractApiErrorMessage(code, errBody)
+                if (isGoogleCloud && code == 404) {
+                    continue
+                }
+                throw IllegalStateException(lastErrorMsg)
             }
         }
 
-        response.use { okResp ->
-            if (!okResp.isSuccessful) {
-                val err = okResp.body?.string()
-                throw IllegalStateException(extractApiErrorMessage(okResp.code, err))
-            }
-
+        val finalResp = okResponse ?: throw IllegalStateException(lastErrorMsg)
+        finalResp.use { okResp ->
             val source = okResp.body?.source() ?: return@use
             while (currentCoroutineContext().isActive) {
                 val line = source.readUtf8Line() ?: break
@@ -285,8 +314,8 @@ class GeminiSseModelGateway(
                 if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
 
                 val root = JSONObject(jsonStr)
-                val candidates = root.optJSONArray("candidates") ?: continue
-                val first = candidates.optJSONObject(0) ?: continue
+                val candArr = root.optJSONArray("candidates") ?: continue
+                val first = candArr.optJSONObject(0) ?: continue
                 val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: continue
                 for (i in 0 until parts.length()) {
                     val part = parts.optJSONObject(i) ?: continue
@@ -301,6 +330,7 @@ class GeminiSseModelGateway(
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val unsupportedThinkingModels = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        val resolvedTextModels = java.util.concurrent.ConcurrentHashMap<String, String>()
     }
 }
 
@@ -437,6 +467,7 @@ class AnthropicSseModelGateway(
 object MultimodalPlannerClient {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val unsupportedPlannerThinking = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val resolvedPlannerModels = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     suspend fun requestCompletion(
         config: LlmConfig,
@@ -472,7 +503,6 @@ object MultimodalPlannerClient {
         maxTokens: Int,
         client: OkHttpClient
     ): String {
-        val endpoint = "${config.baseUrl.trimEnd('/')}/${config.model}:generateContent"
         val parts = JSONArray().put(JSONObject().put("text", userPrompt))
         if (!screenshotBase64.isNullOrBlank()) {
             parts.put(
@@ -495,7 +525,8 @@ object MultimodalPlannerClient {
                 .put("generationConfig", genCfg)
         }
 
-        fun runCall(disableThinking: Boolean): okhttp3.Response {
+        fun runCall(targetModel: String, disableThinking: Boolean): okhttp3.Response {
+            val endpoint = "${config.baseUrl.trimEnd('/')}/$targetModel:generateContent"
             val req = Request.Builder()
                 .url(endpoint)
                 .header("x-goog-api-key", config.apiKey)
@@ -504,33 +535,56 @@ object MultimodalPlannerClient {
             return client.newCall(req).execute()
         }
 
-        var resp = runCall(disableThinking = !unsupportedPlannerThinking.contains(config.model))
-        if (!resp.isSuccessful && resp.code == 400) {
-            val errBody = resp.body?.string().orEmpty()
-            resp.close()
-            if (errBody.contains("thinking", ignoreCase = true)) {
-                unsupportedPlannerThinking[config.model] = true
-                resp = runCall(disableThinking = false)
+        val cacheKey = "${config.baseUrl.trimEnd('/')}:${config.apiKey.hashCode()}:${config.model}"
+        val candidates = linkedSetOf<String>()
+        resolvedPlannerModels[cacheKey]?.let { candidates += it }
+        candidates += config.model
+        ModelDiscoveryService.cachedModels(config.apiKey, config.baseUrl)?.textModels?.forEach { candidates += it }
+        candidates += "gemini-2.5-flash"
+        candidates += "gemini-2.5-flash-lite"
+        candidates += "gemini-2.0-flash"
+
+        var lastErrorMsg = "Gemini planner call failed."
+        for (targetModel in candidates) {
+            var resp = runCall(targetModel, disableThinking = !unsupportedPlannerThinking.contains(targetModel))
+            if (!resp.isSuccessful && resp.code == 400) {
+                val errBody = resp.body?.string().orEmpty()
+                resp.close()
+                if (errBody.contains("thinking", ignoreCase = true)) {
+                    unsupportedPlannerThinking[targetModel] = true
+                    resp = runCall(targetModel, disableThinking = false)
+                } else {
+                    lastErrorMsg = extractApiErrorMessage(400, errBody)
+                    if (errBody.contains("not found", ignoreCase = true) || errBody.contains("not supported", ignoreCase = true)) {
+                        continue
+                    }
+                    error(lastErrorMsg)
+                }
+            }
+
+            if (resp.isSuccessful) {
+                val raw = resp.use { it.body?.string().orEmpty() }
+                resolvedPlannerModels[cacheKey] = targetModel
+                val root = JSONObject(raw)
+                val cand = root.optJSONArray("candidates")?.optJSONObject(0) ?: error("No candidate returned.")
+                val resParts = cand.optJSONObject("content")?.optJSONArray("parts") ?: error("Empty model response.")
+                return buildString {
+                    for (i in 0 until resParts.length()) {
+                        val p = resParts.optJSONObject(i) ?: continue
+                        if (!p.optBoolean("thought", false)) {
+                            append(p.optString("text"))
+                        }
+                    }
+                }.trim()
             } else {
-                error(extractApiErrorMessage(400, errBody))
+                val code = resp.code
+                val raw = resp.use { it.body?.string().orEmpty() }
+                lastErrorMsg = extractApiErrorMessage(code, raw)
+                if (code == 404) continue
+                error(lastErrorMsg)
             }
         }
-
-        resp.use { okResp ->
-            val raw = okResp.body?.string().orEmpty()
-            if (!okResp.isSuccessful) error(extractApiErrorMessage(okResp.code, raw))
-            val root = JSONObject(raw)
-            val cand = root.optJSONArray("candidates")?.optJSONObject(0) ?: error("No candidate returned.")
-            val resParts = cand.optJSONObject("content")?.optJSONArray("parts") ?: error("Empty model response.")
-            return buildString {
-                for (i in 0 until resParts.length()) {
-                    val p = resParts.optJSONObject(i) ?: continue
-                    if (!p.optBoolean("thought", false)) {
-                        append(p.optString("text"))
-                    }
-                }
-            }.trim()
-        }
+        error(lastErrorMsg)
     }
 
     private fun callAnthropic(
@@ -977,8 +1031,12 @@ object AndroidAppLauncher {
         }.getOrDefault(emptyList())
 
         val matched = apps.firstOrNull { info ->
+            info.loadLabel(pm).toString().trim().lowercase() == target
+        } ?: apps.firstOrNull { info ->
+            info.loadLabel(pm).toString().trim().lowercase().startsWith(target)
+        } ?: apps.firstOrNull { info ->
             val label = info.loadLabel(pm).toString().lowercase()
-            label == target || label.contains(target) || info.activityInfo.packageName.lowercase().contains(target)
+            label.contains(target) || info.activityInfo.packageName.lowercase().contains(target)
         } ?: return null
 
         val pkg = matched.activityInfo.packageName

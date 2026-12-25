@@ -41,7 +41,8 @@ data class ScreenControlNode(
     val enabled: Boolean,
     val isPassword: Boolean,
     val scrollDirections: List<String> = emptyList(),
-    val currentValue: String = ""
+    val currentValue: String = "",
+    val windowId: Int = -1
 ) {
     fun centerXPx(): Int = (leftPx + rightPx) / 2
     fun centerYPx(): Int = (topPx + bottomPx) / 2
@@ -70,8 +71,8 @@ data class ObservedScreen(
         return "$appLabel: $topLabels".trim().take(120)
     }
 
-    fun toPromptSummary(maxRows: Int = 80, includeFull: Boolean = false): String {
-        val limit = if (includeFull) controls.size.coerceAtMost(140) else maxRows
+    fun toPromptSummary(maxRows: Int = 120, includeFull: Boolean = false): String {
+        val limit = if (includeFull) controls.size.coerceAtMost(160) else maxRows
         val arr = JSONArray()
         controls.take(limit).forEach { node ->
             val actions = buildList {
@@ -95,7 +96,12 @@ data class ObservedScreen(
                     if (isNotEmpty()) append(" = ")
                     append("\"${node.currentValue.take(48)}\"")
                 }
-            }.ifBlank { node.viewId }.take(96)
+                val isInteractive = node.clickable || node.longClickable || node.editable || node.role == "tab"
+                if (node.viewId.isNotBlank() && (isEmpty() || (isInteractive && !node.label.contains(node.viewId, ignoreCase = true) && node.label.length < 36))) {
+                    if (isNotEmpty()) append(" ")
+                    append("#${node.viewId.take(28)}")
+                }
+            }.take(96)
 
             arr.put(
                 JSONArray()
@@ -201,19 +207,51 @@ object AccessibilityScreenReader {
             )
         }
 
-        val nodes = mutableListOf<ScreenControlNode>()
+        data class RawCandidate(
+            val order: Int,
+            val interactivePriority: Boolean,
+            val node: ScreenControlNode
+        )
+
+        val candidates = mutableListOf<RawCandidate>()
+        var visitedCount = 0
+        var orderSeq = 0
         var truncated = false
-        var nextRef = 1
 
         fun normX(px: Int): Int = ((px.toFloat() / width) * 1000f).roundToInt().coerceIn(0, 1000)
         fun normY(px: Int): Int = ((px.toFloat() / height) * 1000f).roundToInt().coerceIn(0, 1000)
 
+        fun collectDescendantLabel(node: AccessibilityNodeInfo, maxDepth: Int = 4): String {
+            val parts = linkedSetOf<String>()
+            fun gather(cur: AccessibilityNodeInfo?, d: Int) {
+                if (cur == null || d > maxDepth || parts.size >= 3) return
+                if (!cur.isVisibleToUser || cur.isPassword) return
+                val desc = cur.contentDescription?.toString()?.trim().orEmpty()
+                val txt = cur.text?.toString()?.trim().orEmpty()
+                val hint = cur.hintText?.toString()?.trim().orEmpty()
+                val piece = desc.ifBlank { txt }.ifBlank { hint }
+                if (piece.isNotBlank() && piece.length <= 64) {
+                    parts += piece
+                }
+                for (i in 0 until cur.childCount) {
+                    gather(cur.getChild(i), d + 1)
+                    if (parts.size >= 3) break
+                }
+            }
+            for (i in 0 until node.childCount) {
+                gather(node.getChild(i), 1)
+                if (parts.size >= 3) break
+            }
+            return parts.joinToString(" • ").take(96)
+        }
+
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 30) return
-            if (nodes.size >= 140) {
+            if (node == null || depth > 34) return
+            if (visitedCount >= 750) {
                 truncated = true
                 return
             }
+            visitedCount++
             if (!node.isVisibleToUser) return
 
             val bounds = Rect()
@@ -225,7 +263,6 @@ object AccessibilityScreenReader {
             val rawText = if (isPass) "" else node.text?.toString()?.trim().orEmpty()
             val desc = if (isPass) "" else node.contentDescription?.toString()?.trim().orEmpty()
             val hint = if (isPass) "" else (node.hintText?.toString()?.trim().orEmpty())
-            val primaryLabel = desc.ifBlank { rawText }.ifBlank { hint }.take(96)
 
             val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
             val role = simplifyRole(node.className?.toString().orEmpty(), node.isClickable, node.isEditable, node.isScrollable)
@@ -237,14 +274,20 @@ object AccessibilityScreenReader {
             }
 
             val interactive = node.isClickable || node.isLongClickable || node.isEditable ||
-                node.isScrollable || node.isCheckable
+                node.isScrollable || node.isCheckable || role == "tab"
+
+            var primaryLabel = desc.ifBlank { rawText }.ifBlank { hint }.take(96)
+            if (primaryLabel.isBlank() && interactive && !isPass) {
+                primaryLabel = collectDescendantLabel(node)
+            }
+
             val meaningful = interactive || primaryLabel.isNotBlank()
 
             if (validBounds && meaningful) {
                 val checkedState: Boolean? = if (node.isCheckable) node.isChecked else null
                 val currentVal = if (!isPass && node.isEditable) rawText else ""
-                nodes += ScreenControlNode(
-                    refId = nextRef++,
+                val control = ScreenControlNode(
+                    refId = 0,
                     label = primaryLabel,
                     role = role,
                     viewId = viewId,
@@ -267,17 +310,35 @@ object AccessibilityScreenReader {
                     enabled = node.isEnabled,
                     isPassword = isPass,
                     scrollDirections = scrollDirs,
-                    currentValue = currentVal
+                    currentValue = currentVal,
+                    windowId = windowId
+                )
+                candidates += RawCandidate(
+                    order = orderSeq++,
+                    interactivePriority = interactive,
+                    node = control
                 )
             }
 
             for (i in 0 until node.childCount) {
                 walk(node.getChild(i), depth + 1)
-                if (truncated) break
+                if (visitedCount >= 750) break
             }
         }
 
         walk(root, 0)
+
+        // Prioritize ALL interactive controls (tabs, buttons, fields, icons, scrollables)
+        // so navigation bars (e.g. Reels, Messages, Search) are never starved out by long feed lists.
+        val interactiveList = candidates.filter { it.interactivePriority }.take(130)
+        val remainingSlots = (160 - interactiveList.size).coerceAtLeast(0)
+        val contextList = candidates.filterNot { it.interactivePriority }.take(remainingSlots)
+        if (candidates.size > interactiveList.size + contextList.size) {
+            truncated = true
+        }
+        val selected = (interactiveList + contextList)
+            .sortedBy { it.order }
+            .mapIndexed { idx, item -> item.node.copy(refId = idx + 1) }
 
         return ObservedScreen(
             windowId = windowId,
@@ -287,7 +348,7 @@ object AccessibilityScreenReader {
             heightPx = height,
             keyboardVisible = imeVisible,
             isSecure = false,
-            controls = nodes,
+            controls = selected,
             truncated = truncated
         )
     }

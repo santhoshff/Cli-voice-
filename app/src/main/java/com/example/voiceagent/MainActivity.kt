@@ -320,8 +320,25 @@ private fun VoiceAgentRoot(initialPendingGoal: String = "") {
                 liveResetTurn.set(true)
             },
             onOpenAppTool = { appName ->
-                AndroidAppLauncher.tryHandleOpenCommand(context, "open $appName")
-                    ?: "App $appName not found on device"
+                val opened = withContext(Dispatchers.Main) {
+                    AndroidAppLauncher.tryHandleOpenCommand(context, "open $appName")
+                } ?: return@GeminiLiveSession "App $appName not found on device"
+                val svc = LunaControlService.current
+                if (svc == null) {
+                    opened
+                } else {
+                    delay(700L)
+                    val screen = withContext(Dispatchers.Main) {
+                        AccessibilityScreenReader.captureScreen(svc, controlStore.state.value.excludedPackages)
+                    }
+                    val labels = screen.controls
+                        .map { it.label.ifBlank { it.viewId } }
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                        .take(25)
+                    if (labels.isEmpty()) opened
+                    else "$opened Visible controls in ${screen.appLabel}: ${labels.joinToString(", ")}."
+                }
             },
             onError = { message ->
                 scope.launch(Dispatchers.Main.immediate) {

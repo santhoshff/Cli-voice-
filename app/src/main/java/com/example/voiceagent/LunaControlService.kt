@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.animation.ValueAnimator
 import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -18,6 +20,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -42,6 +45,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
@@ -53,11 +57,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -129,7 +135,7 @@ class LunaControlService : AccessibilityService() {
     private var inkCardView: View? = null
 
     private var orbXRatio = 0.94f
-    private var orbYRatio = 0.24f
+    private var orbYRatio = 0.46f
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
@@ -172,6 +178,13 @@ class LunaControlService : AccessibilityService() {
     }
 
     fun getPreviousAppPackage(): String? = previousAppPackage
+
+    fun launchAppByPackage(pkg: String): Boolean {
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            ?: return false
+        return runCatching { startActivity(intent); true }.getOrDefault(false)
+    }
 
     fun refreshFloatingVisibility() {
         mainHandler.post {
@@ -471,7 +484,7 @@ class LunaControlService : AccessibilityService() {
                 val width = min(dp(340), dm.widthPixels - dp(24))
                 val params = overlayLayoutParams(width, WRAP_CONTENT, focusable = false, touchable = true).apply {
                     x = (dm.widthPixels - width) / 2
-                    y = dm.heightPixels - dp(126)
+                    y = dp(42)
                 }
 
                 val root = LinearLayout(this).apply {
@@ -561,7 +574,7 @@ class LunaControlService : AccessibilityService() {
             val width = min(dp(320), dm.widthPixels - dp(28))
             val params = overlayLayoutParams(width, WRAP_CONTENT, focusable = false, touchable = true).apply {
                 x = (dm.widthPixels - width) / 2
-                y = dp(76)
+                y = dp(106)
             }
 
             val card = LinearLayout(this).apply {
@@ -813,7 +826,7 @@ class LunaControlService : AccessibilityService() {
                 runCatching { startActivity(intent); true }.getOrDefault(false)
             }
             AgentNavigationKey.SEARCH -> {
-                val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                val focused = activeAppRoot()?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && focused != null) {
                     focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                 } else false
@@ -821,12 +834,42 @@ class LunaControlService : AccessibilityService() {
         }
     }
 
+    fun performMediaControl(action: MediaControlAction): Boolean {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return when (action) {
+            MediaControlAction.PLAY_PAUSE -> dispatchMediaKey(am, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            MediaControlAction.NEXT -> dispatchMediaKey(am, KeyEvent.KEYCODE_MEDIA_NEXT)
+            MediaControlAction.PREVIOUS -> dispatchMediaKey(am, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+            MediaControlAction.VOLUME_UP -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                true
+            }
+            MediaControlAction.VOLUME_DOWN -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                true
+            }
+            MediaControlAction.MUTE -> {
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                true
+            }
+        }
+    }
+
+    private fun dispatchMediaKey(am: AudioManager, keyCode: Int): Boolean {
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        return true
+    }
+
     suspend fun performTap(nodeModel: ScreenControlNode, hold: Boolean = false): Boolean {
         animateCursorTo(nodeModel.centerXPx(), nodeModel.centerYPx())
         val node = findLiveNode(nodeModel)
-        if (node != null && (!nodeModel.isPassword)) {
-            val actionId = if (hold) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
-            if (node.performAction(actionId)) return true
+        if (node != null && !nodeModel.isPassword) {
+            val clickableNode = findClickableTarget(node, hold)
+            if (clickableNode != null) {
+                val actionId = if (hold) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+                if (clickableNode.performAction(actionId)) return true
+            }
         }
         return dispatchTapGesture(nodeModel.centerXPx().toFloat(), nodeModel.centerYPx().toFloat(), hold)
     }
@@ -836,14 +879,50 @@ class LunaControlService : AccessibilityService() {
         return dispatchTapGesture(xPx.toFloat(), yPx.toFloat(), hold = false)
     }
 
-    fun performTypeText(nodeModel: ScreenControlNode, text: String): Boolean {
-        val node = findLiveNode(nodeModel) ?: return false
-        if (node.isPassword) return false
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    suspend fun performDoubleTap(nodeModel: ScreenControlNode): Boolean {
+        animateCursorTo(nodeModel.centerXPx(), nodeModel.centerYPx())
+        return performDoubleTapAt(nodeModel.centerXPx(), nodeModel.centerYPx(), skipCursor = true)
+    }
+
+    suspend fun performDoubleTapAt(xPx: Int, yPx: Int, skipCursor: Boolean = false): Boolean {
+        if (!skipCursor) animateCursorTo(xPx, yPx)
+        val ok1 = dispatchTapGesture(xPx.toFloat(), yPx.toFloat(), hold = false)
+        delay(85L)
+        val ok2 = dispatchTapGesture(xPx.toFloat(), yPx.toFloat(), hold = false)
+        return ok1 || ok2
+    }
+
+    suspend fun performTypeText(nodeModel: ScreenControlNode, text: String, submit: Boolean = false): Boolean {
+        // First tap & focus the field so lazy containers (Instagram DM/Search/Comments) activate an EditText
+        performTap(nodeModel, hold = false)
+        delay(200L)
+
+        val liveRoot = activeAppRoot(nodeModel.windowId)
+        val targetNode = findLiveNode(nodeModel)
+            ?.let { if (it.isEditable) it else findEditableDescendant(it) ?: it }
+            ?: liveRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            ?: return false
+
+        if (targetNode.isPassword) return false
+        targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var typed = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!typed) {
+            // Fallback via Clipboard paste when custom EditText implementations reject ACTION_SET_TEXT
+            typed = withContext(Dispatchers.Main) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("luna_input", text))
+                targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
+        }
+        if (typed && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            delay(100L)
+            targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return typed
     }
 
     suspend fun performScroll(nodeModel: ScreenControlNode?, direction: AgentMoveDirection): Boolean {
@@ -865,15 +944,15 @@ class LunaControlService : AccessibilityService() {
     suspend fun performSwipe(direction: AgentMoveDirection, nodeModel: ScreenControlNode?): Boolean {
         val dm = resources.displayMetrics
         val box = nodeModel?.rectPx() ?: Rect(
-            (dm.widthPixels * 0.15f).toInt(),
-            (dm.heightPixels * 0.2f).toInt(),
-            (dm.widthPixels * 0.85f).toInt(),
-            (dm.heightPixels * 0.8f).toInt()
+            (dm.widthPixels * 0.12f).toInt(),
+            (dm.heightPixels * 0.16f).toInt(),
+            (dm.widthPixels * 0.88f).toInt(),
+            (dm.heightPixels * 0.84f).toInt()
         )
         val cx = box.centerX().toFloat()
         val cy = box.centerY().toFloat()
-        val dx = box.width() * 0.35f
-        val dy = box.height() * 0.35f
+        val dx = box.width() * 0.40f
+        val dy = box.height() * 0.42f
         val (sx, sy, ex, ey) = when (direction) {
             AgentMoveDirection.UP, AgentMoveDirection.BACKWARD -> arrayOf(cx, cy - dy, cx, cy + dy)
             AgentMoveDirection.DOWN, AgentMoveDirection.FORWARD -> arrayOf(cx, cy + dy, cx, cy - dy)
@@ -884,41 +963,101 @@ class LunaControlService : AccessibilityService() {
             moveTo(sx, sy)
             lineTo(ex, ey)
         }
-        return dispatchPathGesture(path, durationMs = 280L)
+        return dispatchPathGesture(path, durationMs = 240L)
     }
 
     private suspend fun dispatchTapGesture(x: Float, y: Float, hold: Boolean): Boolean {
         val path = Path().apply { moveTo(x.coerceAtLeast(1f), y.coerceAtLeast(1f)) }
-        return dispatchPathGesture(path, durationMs = if (hold) 650L else 70L)
+        return dispatchPathGesture(path, durationMs = if (hold) 650L else 60L)
     }
 
-    private suspend fun dispatchPathGesture(path: Path, durationMs: Long): Boolean =
-        suspendCancellableCoroutine { cont ->
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
-                .build()
-            val accepted = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                null
-            )
-            if (!accepted && cont.isActive) cont.resume(false)
+    private fun setOverlaysPassThrough(passThrough: Boolean) {
+        mainHandler.post {
+            listOfNotNull(orbView, statusStripView, replyBubbleView).forEach { v ->
+                val lp = v.layoutParams as? WindowManager.LayoutParams ?: return@forEach
+                lp.flags = if (passThrough) {
+                    lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                } else {
+                    lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                }
+                runCatching { windowManager.updateViewLayout(v, lp) }
+            }
         }
+    }
+
+    private suspend fun dispatchPathGesture(path: Path, durationMs: Long): Boolean {
+        setOverlaysPassThrough(true)
+        delay(24L)
+        return try {
+            suspendCancellableCoroutine { cont ->
+                val gesture = GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+                    .build()
+                val accepted = dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null
+                )
+                if (!accepted && cont.isActive) cont.resume(false)
+            }
+        } finally {
+            setOverlaysPassThrough(false)
+        }
+    }
+
+    private fun activeAppRoot(preferredWindowId: Int = -1): AccessibilityNodeInfo? {
+        val allWindows = runCatching { windows.orEmpty() }.getOrDefault(emptyList())
+        if (preferredWindowId != -1) {
+            allWindows.firstOrNull {
+                it.id == preferredWindowId && it.root?.packageName?.toString() != packageName
+            }?.root?.let { return it }
+        }
+        val activeNonLuna = allWindows.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                (it.isActive || it.isFocused) &&
+                it.root?.packageName?.toString() != packageName
+        } ?: allWindows.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                it.root?.packageName?.toString() != packageName
+        }
+        return activeNonLuna?.root ?: rootInActiveWindow?.takeIf { it.packageName?.toString() != packageName }
+    }
+
+    private fun findClickableTarget(node: AccessibilityNodeInfo, hold: Boolean): AccessibilityNodeInfo? {
+        var cur: AccessibilityNodeInfo? = node
+        repeat(4) {
+            val c = cur ?: return null
+            if (if (hold) c.isLongClickable else c.isClickable) return c
+            cur = c.parent
+        }
+        return null
+    }
+
+    private fun findEditableDescendant(node: AccessibilityNodeInfo, depth: Int = 0): AccessibilityNodeInfo? {
+        if (depth > 4) return null
+        if (node.isEditable) return node
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { child ->
+                findEditableDescendant(child, depth + 1)?.let { return it }
+            }
+        }
+        return null
+    }
 
     private fun findLiveNode(target: ScreenControlNode): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+        val root = activeAppRoot(target.windowId) ?: return null
         var fallback: AccessibilityNodeInfo? = null
         val rect = Rect()
 
         fun search(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
-            if (node == null || depth > 30) return null
+            if (node == null || depth > 34) return null
             if (node.isVisibleToUser) {
                 node.getBoundsInScreen(rect)
                 val dist = abs(rect.left - target.leftPx) + abs(rect.top - target.topPx) +
@@ -926,10 +1065,12 @@ class LunaControlService : AccessibilityService() {
                 val lbl = node.contentDescription?.toString()?.trim().orEmpty()
                     .ifBlank { node.text?.toString()?.trim().orEmpty() }
                 val vid = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
-                if (dist <= 16 && (target.label.isBlank() || lbl == target.label || vid == target.viewId)) {
+                if (dist <= 20 && (target.label.isBlank() || lbl == target.label || vid == target.viewId || target.label.contains(lbl, ignoreCase = true))) {
                     return node
                 }
                 if (fallback == null && target.label.isNotBlank() && lbl.equals(target.label, ignoreCase = true)) {
+                    fallback = node
+                } else if (fallback == null && target.viewId.isNotBlank() && vid == target.viewId) {
                     fallback = node
                 }
             }

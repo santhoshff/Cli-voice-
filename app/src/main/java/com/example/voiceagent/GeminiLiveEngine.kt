@@ -52,12 +52,13 @@ data class DiscoveredModels(
  */
 object GeminiLiveProtocol {
     const val LIVE_SYSTEM_PROMPT =
-        "You are Luna AI, a warm, empathetic, ultra-natural voice companion on Android. " +
+        "You are Luna AI, a warm, empathetic, ultra-natural voice companion and full-device Android controller. " +
             "Sound like a real person talking over voice — use natural contractions, relaxed phrasing, and warm conversational rhythm, never stiff or scripted. " +
             "Keep replies concise (1 or 2 crisp sentences unless asked for more) with NO markdown or formatting. " +
             "Match the user's language (natural English or casual everyday spoken Tamil/Tanglish — never stiff formal literary Tamil). " +
-            "If the user asks to open an installed app like Instagram or YouTube, call open_app immediately. " +
-            "If the user asks to perform multi-step actions inside an app, tap/type/scroll, draw/circle on screen, check what is on screen, or run math/timers/device checks, call control_phone, inspect_screen, or phone_tool."
+            "If the user only asks to open an app (like Instagram or YouTube), call open_app immediately. " +
+            "If the user asks to control anything inside an app (for example Reels, Messages/DMs, Search, Profile, Likes, Comments, Stories, tapping buttons, typing text, scrolling/swiping next or previous, double-tapping, going back/home/recents/notifications, controlling media play/pause/volume, or opening an app AND navigating inside it), ALWAYS call control_phone immediately with the full goal — never say you cannot control an app's UI without running control_phone first. " +
+            "Call inspect_screen to read what is currently visible on screen, or phone_tool for math, conversions, clocks, device checks, or timers."
 
     val FALLBACK_LIVE_MODELS = listOf(
         "gemini-2.5-flash-native-audio-preview-12-2025",
@@ -153,7 +154,7 @@ object GeminiLiveProtocol {
                 )
             val controlPhoneDecl = JSONObject()
                 .put("name", "control_phone")
-                .put("description", "Operates apps via Android Accessibility (tap buttons, navigate tabs, type, scroll, answer questions about the active screen, circle controls, or sketch drawings).")
+                .put("description", "Autonomous Android controller that operates ANY app or system UI: open apps, switch to Instagram Reels or Messages/DMs, tap/double-tap/hold buttons, swipe/scroll feeds or Reels, type messages/search queries, press back/home/recents/notifications, control media play/pause/volume, circle controls, or sketch.")
                 .put(
                     "parameters",
                     JSONObject()
@@ -164,7 +165,7 @@ object GeminiLiveProtocol {
                                 "goal",
                                 JSONObject()
                                     .put("type", "STRING")
-                                    .put("description", "Full user request, e.g. 'Open Clock and go to Stopwatch' or 'Circle the search button'.")
+                                    .put("description", "Full user request, e.g. 'Open Instagram and go to Reels', 'Open messages in Instagram', 'Next reel', or 'Type hello in the message box'.")
                             )
                         )
                         .put("required", JSONArray().put("goal"))
@@ -468,7 +469,7 @@ class GeminiLiveSession(
     private val onUserTranscript: (String) -> Unit,
     private val onAssistantDelta: (String, Boolean) -> Unit,
     private val onTurnFinished: () -> Unit,
-    private val onOpenAppTool: (String) -> String,
+    private val onOpenAppTool: suspend (String) -> String,
     private val onError: (String) -> Unit,
     private val onFunctionTool: (suspend (String, JSONObject) -> String)? = null
 ) {
@@ -645,15 +646,16 @@ class GeminiLiveSession(
                         }
 
                         is LiveServerEvent.OpenAppToolCall -> {
-                            scope.launch(Dispatchers.Main) {
-                                val result = onOpenAppTool(ev.appName)
+                            scope.launch(Dispatchers.IO) {
+                                val result = runCatching { onOpenAppTool(ev.appName) }
+                                    .getOrElse { it.message ?: "App launch error" }
                                 val respJson = GeminiLiveProtocol.buildToolResponseJson(ev.callId, "open_app", result)
                                 webSocket.send(respJson)
                             }
                         }
 
                         is LiveServerEvent.FunctionToolCall -> {
-                            scope.launch(Dispatchers.Main) {
+                            scope.launch(Dispatchers.IO) {
                                 val result = runCatching {
                                     onFunctionTool?.invoke(ev.name, ev.args) ?: "Tool ${ev.name} is not enabled yet."
                                 }.getOrElse { it.message ?: "Tool error" }

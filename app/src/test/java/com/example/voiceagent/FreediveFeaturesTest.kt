@@ -218,4 +218,79 @@ class FreediveFeaturesTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun `DeviceAgentProtocol parses doubleTap media controls and submit flag`() {
+        val dblRef = DeviceAgentProtocol.parseProposal("""{"tool":"do","doubleTap":12}""").getOrThrow().tool
+            as AgentActionTool.DoubleTapRef
+        assertEquals(12, dblRef.refId)
+
+        val dblPt = DeviceAgentProtocol.parseProposal("""{"tool":"do","doubleTap":[500,480]}""").getOrThrow().tool
+            as AgentActionTool.DoubleTapPoint
+        assertEquals(500, dblPt.xNorm)
+        assertEquals(480, dblPt.yNorm)
+
+        val media = DeviceAgentProtocol.parseProposal("""{"tool":"do","media":"play_pause"}""").getOrThrow().tool
+            as AgentActionTool.MediaControl
+        assertEquals(MediaControlAction.PLAY_PAUSE, media.action)
+
+        val typed = DeviceAgentProtocol.parseProposal("""{"tool":"do","ref":9,"type":"hi","submit":true}""").getOrThrow().tool
+            as AgentActionTool.TypeText
+        assertEquals("hi", typed.text)
+        assertTrue(typed.submit)
+    }
+
+    @Test
+    fun `ObservedScreen summary includes viewId hints on interactive tabs and icons`() {
+        val reels = ScreenControlNode(
+            1, "Reels", "tab", "clips_tab",
+            400, 2100, 600, 2300, 370, 880, 555, 960,
+            clickable = true, longClickable = false, editable = false, scrollable = false,
+            checkable = false, checked = null, selected = false, focused = false, enabled = true, isPassword = false
+        )
+        val dm = ScreenControlNode(
+            2, "", "button", "action_bar_inbox_button",
+            920, 100, 1040, 220, 850, 40, 960, 90,
+            clickable = true, longClickable = false, editable = false, scrollable = false,
+            checkable = false, checked = null, selected = false, focused = false, enabled = true, isPassword = false
+        )
+        val summary = ObservedScreen(1, "com.instagram.android", "Instagram", 1080, 2400, false, false, listOf(reels, dm))
+            .toPromptSummary()
+        assertTrue(summary.contains("Reels #clips_tab"))
+        assertTrue(summary.contains("#action_bar_inbox_button"))
+    }
+
+    @Test
+    fun `MultimodalPlannerClient falls back cleanly on HTTP 404 model error`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":{"message":"Model not found"}}"""))
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"candidates":[{"content":{"parts":[{"text":"{\"tool\":\"do\",\"tap\":1}"}]}}]}"""
+            )
+        )
+        server.start()
+        try {
+            val cfg = LlmConfig(
+                provider = LlmProvider.GEMINI,
+                apiKey = "test-key",
+                model = "nonexistent-model-test",
+                baseUrl = server.url("/v1beta/models").toString()
+            )
+            val res = MultimodalPlannerClient.requestCompletion(
+                config = cfg,
+                systemPrompt = "Return JSON",
+                userPrompt = "Tap Reels",
+                client = OkHttpClient()
+            )
+            assertTrue(res.isSuccess)
+            assertEquals("""{"tool":"do","tap":1}""", res.getOrThrow())
+            val firstReq = server.takeRequest()
+            val secondReq = server.takeRequest()
+            assertTrue(firstReq.path!!.contains("nonexistent-model-test:generateContent"))
+            assertTrue(secondReq.path!!.contains("gemini-2.5-flash:generateContent"))
+        } finally {
+            server.shutdown()
+        }
+    }
 }

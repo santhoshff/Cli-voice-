@@ -102,20 +102,38 @@ class DeviceAgentRunner(
         if (LunaControlService.current == null) return false
 
         // Keep normal voice/chat questions on the ultra-fast streaming LLM path;
-        // only route explicit phone/UI automation commands through the multi-step Accessibility planner.
+        // route phone/app/media/navigation/UI commands (English + Tamil/Tanglish) through the device controller.
         val imperativePrefixes = listOf(
-            "open ", "launch ", "tap ", "click ", "long press ", "hold ", "scroll ",
-            "swipe ", "type ", "hide keyboard", "go back", "go home", "switch to ",
-            "turn on ", "turn off "
+            "open ", "launch ", "go to ", "navigate ", "tap ", "click ", "press ",
+            "double tap ", "long press ", "hold ", "scroll ", "swipe ", "type ",
+            "enter ", "reply ", "send ", "message ", "dm ", "like ", "comment ",
+            "share ", "follow ", "unfollow ", "search ", "play ", "pause", "resume",
+            "next ", "previous ", "mute", "unmute", "volume ", "hide keyboard",
+            "go back", "go home", "switch to ", "turn on ", "turn off ", "show ", "close "
+        )
+        val exactCommands = setOf(
+            "back", "home", "recents", "recent apps", "notifications", "quick settings",
+            "reels", "messages", "inbox", "next", "previous", "scroll down", "scroll up",
+            "swipe left", "swipe right", "like", "pause", "play", "resume", "mute",
+            "unmute", "volume up", "volume down"
         )
         val screenTargets = listOf(
             "this screen", "my screen", "on screen", "what's on screen", "what is on screen",
-            "this app", "current app", "current screen", "in clock", "in settings",
-            "in youtube", "on youtube", "in instagram", "on instagram", "in chrome",
-            "in files", "in calculator", "in gmail", "into \"", " -> "
+            "this app", "current app", "current screen", "reels", "reel", "messages",
+            "direct message", "inbox", "stories", "story", "comments", "notifications",
+            "quick settings", "recents", "in clock", "in settings", "in youtube",
+            "on youtube", "in instagram", "on instagram", "in whatsapp", "on whatsapp",
+            "in chrome", "in files", "in calculator", "in gmail", "into \"", " -> "
         )
-        return imperativePrefixes.any { lower.startsWith(it) } ||
-            screenTargets.any { lower.contains(it) }
+        val tamilControlHints = listOf(
+            "ரீல்ஸ்", "மெசேஜ்", "இன்ஸ்டாகிராம்", "யூடியூப்", "வாட்ஸ்அப்", "செட்டிங்ஸ்",
+            "ஸ்க்ரோல்", "லைக்", "கமெண்ட்", "ஓபன்", "தொடு", "அழுத்து", "பேக்", "ஹோம்",
+            "வால்யூம்", "நெக்ஸ்ட்", "பாஸ்", "பிளே"
+        )
+        return lower in exactCommands ||
+            imperativePrefixes.any { lower.startsWith(it) } ||
+            screenTargets.any { lower.contains(it) } ||
+            tamilControlHints.any { trimmed.contains(it) }
     }
 
     suspend fun executeGoal(goal: String, fromOverlay: Boolean = false): AgentTaskResult {
@@ -243,9 +261,23 @@ class DeviceAgentRunner(
                 val screen = withContext(Dispatchers.Main) {
                     AccessibilityScreenReader.captureScreen(svc, controlStore.state.value.excludedPackages)
                 }
-                val labels = screen.controls.map { it.label }.filter { it.isNotBlank() }.distinct().take(12)
-                val summary = if (labels.isEmpty()) "No readable controls found on ${screen.appLabel}."
-                else "In ${screen.appLabel}: ${labels.joinToString(", ")}."
+                val labels = screen.controls
+                    .map { it.label.ifBlank { it.viewId } }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .take(35)
+                val prevHint = svc.getPreviousAppPackage()?.let { pkg ->
+                    PhoneToolsEngine.listInstalledApps(context).firstOrNull { it.packageName == pkg }?.label ?: pkg
+                }
+                val summary = if (labels.isEmpty()) {
+                    if (screen.packageName == context.packageName && prevHint != null) {
+                        "Luna AI is in the foreground (previous app: $prevHint). Use control_phone to switch back to $prevHint and act on it."
+                    } else {
+                        "No readable controls found on ${screen.appLabel}."
+                    }
+                } else {
+                    "In ${screen.appLabel}: ${labels.joinToString(", ")}."
+                }
                 addStep(summary)
                 return AgentTaskResult(
                     spokenReply = summary,
@@ -306,6 +338,11 @@ class DeviceAgentRunner(
                 )
             }
 
+            // 3a. Instant 0ms hardware/navigation/media/swipe fast-path when unambiguous
+            tryDirectSystemOrGesture(svc, goal, startedAt, ::addStep, steps)?.let { fastRes ->
+                return fastRes
+            }
+
             return runPlannerLoop(svc, goal, fromOverlay, startedAt, ::addStep, steps)
         } finally {
             _isRunning.value = false
@@ -313,6 +350,115 @@ class DeviceAgentRunner(
             _pendingConfirmation.value = null
             LunaControlService.current?.hideTaskOverlays()
         }
+    }
+
+    private suspend fun tryDirectSystemOrGesture(
+        svc: LunaControlService,
+        goal: String,
+        startedAt: Long,
+        addStep: (String) -> Unit,
+        steps: MutableList<String>
+    ): AgentTaskResult? {
+        val clean = goal.trim().lowercase(Locale.ROOT).trimEnd('.', '!', '?')
+        if (clean.contains(" and ") || clean.contains(" then ") || clean.contains(",")) return null
+
+        val navKey = when (clean) {
+            "go back", "back", "பேக்", "பின்னால் போ" -> AgentNavigationKey.BACK
+            "go home", "home", "home screen", "ஹோம்", "ஹோம் போ" -> AgentNavigationKey.HOME
+            "hide keyboard", "close keyboard", "dismiss keyboard" -> AgentNavigationKey.HIDE_KEYBOARD
+            "open notifications", "show notifications", "notifications", "pull down notifications" -> AgentNavigationKey.NOTIFICATIONS
+            "open quick settings", "quick settings", "control center" -> AgentNavigationKey.QUICK_SETTINGS
+            "open recents", "recents", "recent apps", "switch app", "app switcher" -> AgentNavigationKey.RECENTS
+            "previous app", "switch back", "last app" -> AgentNavigationKey.PREVIOUS
+            else -> null
+        }
+        if (navKey != null) {
+            addStep("System ${navKey.name.lowercase()}")
+            withContext(Dispatchers.Main) { svc.performGlobalNavigation(navKey) }
+            val reply = when (navKey) {
+                AgentNavigationKey.BACK -> "Went back."
+                AgentNavigationKey.HOME -> "Went to Home screen."
+                AgentNavigationKey.HIDE_KEYBOARD -> "Keyboard hidden."
+                AgentNavigationKey.NOTIFICATIONS -> "Opened notifications."
+                AgentNavigationKey.QUICK_SETTINGS -> "Opened Quick Settings."
+                AgentNavigationKey.RECENTS -> "Opened recent apps."
+                AgentNavigationKey.PREVIOUS -> "Switched to previous app."
+                AgentNavigationKey.SEARCH -> "Submitted search."
+            }
+            return AgentTaskResult(reply, cardTitle = "Navigation", cardBody = reply, steps = steps, durationMs = System.currentTimeMillis() - startedAt)
+        }
+
+        val mediaAction = when (clean) {
+            "pause", "pause video", "pause music", "play", "resume", "resume video", "play pause", "பாஸ்", "பிளே" -> MediaControlAction.PLAY_PAUSE
+            "next track", "next song", "skip song", "skip track" -> MediaControlAction.NEXT
+            "previous track", "previous song", "last song" -> MediaControlAction.PREVIOUS
+            "volume up", "increase volume", "louder", "வால்யூம் ஏத்து", "சவுண்ட் ஏத்து" -> MediaControlAction.VOLUME_UP
+            "volume down", "decrease volume", "quieter", "lower volume", "வால்யூம் குறை", "சவுண்ட் குறை" -> MediaControlAction.VOLUME_DOWN
+            "mute", "unmute", "toggle mute" -> MediaControlAction.MUTE
+            else -> null
+        }
+        if (mediaAction != null) {
+            addStep("Media ${mediaAction.name.lowercase()}")
+            withContext(Dispatchers.Main) { svc.performMediaControl(mediaAction) }
+            val reply = when (mediaAction) {
+                MediaControlAction.PLAY_PAUSE -> "Toggled play/pause."
+                MediaControlAction.NEXT -> "Skipped to next track."
+                MediaControlAction.PREVIOUS -> "Returned to previous track."
+                MediaControlAction.VOLUME_UP -> "Turned volume up."
+                MediaControlAction.VOLUME_DOWN -> "Turned volume down."
+                MediaControlAction.MUTE -> "Toggled mute."
+            }
+            return AgentTaskResult(reply, cardTitle = "Media & Volume", cardBody = reply, steps = steps, durationMs = System.currentTimeMillis() - startedAt)
+        }
+
+        val swipeDir = when (clean) {
+            "next reel", "scroll down", "swipe down", "go down", "ஸ்க்ரோல் பண்ணு", "அடுத்த ரீல்", "நெக்ஸ்ட் ரீல்" -> AgentMoveDirection.DOWN
+            "previous reel", "scroll up", "swipe up", "go up", "முந்தைய ரீல்" -> AgentMoveDirection.UP
+            "swipe left", "next story" -> AgentMoveDirection.RIGHT
+            "swipe right", "previous story" -> AgentMoveDirection.LEFT
+            else -> null
+        }
+        if (swipeDir != null) {
+            val currentScreen = withContext(Dispatchers.Main) {
+                AccessibilityScreenReader.captureScreen(svc, controlStore.state.value.excludedPackages)
+            }
+            if (currentScreen.packageName == context.packageName) {
+                svc.getPreviousAppPackage()?.let { prev ->
+                    if (!isLauncherPackage(prev)) {
+                        svc.launchAppByPackage(prev)
+                        delay(700L)
+                    }
+                }
+            }
+            addStep("Swipe ${swipeDir.name.lowercase()}")
+            svc.performSwipe(swipeDir, null)
+            delay(250L)
+            return AgentTaskResult("Done.", cardTitle = "Gesture", cardBody = "Swiped ${swipeDir.name.lowercase()}.", steps = steps, durationMs = System.currentTimeMillis() - startedAt)
+        }
+
+        return null
+    }
+
+    private fun isLauncherPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase(Locale.ROOT)
+        return lower.contains("launcher") || lower == "com.android.systemui" || lower == context.packageName
+    }
+
+    private suspend fun waitForExternalScreen(svc: LunaControlService, excluded: Set<String>, maxWaitMs: Long = 1650L): ObservedScreen {
+        var latest = withContext(Dispatchers.Main) {
+            AccessibilityScreenReader.captureScreen(svc, excluded)
+        }
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline &&
+            (latest.packageName.isBlank() || latest.packageName == context.packageName || latest.controls.isEmpty())
+        ) {
+            delay(150L)
+            waitIfPausedOrCancelled()
+            latest = withContext(Dispatchers.Main) {
+                AccessibilityScreenReader.captureScreen(svc, excluded)
+            }
+        }
+        return latest
     }
 
     private suspend fun runPlannerLoop(
@@ -335,6 +481,11 @@ class DeviceAgentRunner(
                 goal.split(' ').any { w -> w.length >= 4 && app.label.contains(w, ignoreCase = true) }
         }.map { it.label }
 
+        val prevPkg = svc.getPreviousAppPackage()
+        val prevAppLabel = prevPkg?.let { pkg ->
+            installedApps.firstOrNull { it.packageName == pkg }?.label ?: pkg
+        }
+
         val systemPrompt = DeviceAgentProtocol.buildPlannerSystemPrompt(
             allowScreenshots = prefs.shareScreenshots,
             allowDrawing = true
@@ -344,9 +495,31 @@ class DeviceAgentRunner(
             waitIfPausedOrCancelled()
             val cfg = settingsStore.config.value
 
-            val currentScreen = withContext(Dispatchers.Main) {
+            var currentScreen = withContext(Dispatchers.Main) {
                 AccessibilityScreenReader.captureScreen(svc, prefs.excludedPackages)
             }
+
+            // If Luna AI itself is in the foreground on Turn 1, jump directly into the requested app
+            // (or resume the previous app) so we inspect real app controls instead of Luna AI's empty shell.
+            if (turn == 1 && (currentScreen.packageName == context.packageName || currentScreen.packageName.isBlank())) {
+                val mentionedApp = installedApps
+                    .sortedByDescending { it.label.length }
+                    .firstOrNull { it.label.length >= 3 && goal.contains(it.label, ignoreCase = true) }
+                if (mentionedApp != null) {
+                    addStep("Open ${mentionedApp.label}")
+                    if (!confirmStepIfRequired("Open ${mentionedApp.label}", mentionedApp.packageName)) {
+                        return cancelledResult(steps, startedAt)
+                    }
+                    svc.launchAppByPackage(mentionedApp.packageName)
+                    currentScreen = waitForExternalScreen(svc, prefs.excludedPackages)
+                } else if (prevPkg != null && !isLauncherPackage(prevPkg)) {
+                    val resumeName = prevAppLabel ?: "previous app"
+                    addStep("Switch to $resumeName")
+                    svc.launchAppByPackage(prevPkg)
+                    currentScreen = waitForExternalScreen(svc, prefs.excludedPackages)
+                }
+            }
+
             if (currentScreen.isSecure) {
                 return AgentTaskResult(
                     spokenReply = "Stopped because ${currentScreen.appLabel} is marked private or excluded.",
@@ -392,7 +565,8 @@ class DeviceAgentRunner(
                 stepHistory = steps,
                 installedAppsHint = installedHints,
                 memoryHints = memoryHints,
-                fullTree = fullTreeNext
+                fullTree = fullTreeNext,
+                previousAppHint = prevAppLabel
             )
             fullTreeNext = false
 
@@ -495,6 +669,22 @@ class DeviceAgentRunner(
                     }
                 }
 
+                is AgentActionTool.DoubleTapRef -> {
+                    val target = currentScreen.controls.firstOrNull { it.refId == tool.refId }
+                    if (target == null) {
+                        addStep("Ref #${tool.refId} missing on screen, retrying")
+                    } else {
+                        val name = target.label.ifBlank { target.viewId }.ifBlank { "item #${target.refId}" }
+                        val stepDesc = "Double tap '$name'"
+                        addStep(stepDesc)
+                        if (!confirmStepIfRequired(stepDesc, currentScreen.packageName)) {
+                            return cancelledResult(steps, startedAt)
+                        }
+                        svc.performDoubleTap(target)
+                        delay(450L)
+                    }
+                }
+
                 is AgentActionTool.TapBatch -> {
                     val names = tool.refIds.mapNotNull { id ->
                         currentScreen.controls.firstOrNull { it.refId == id }
@@ -523,6 +713,18 @@ class DeviceAgentRunner(
                     delay(500L)
                 }
 
+                is AgentActionTool.DoubleTapPoint -> {
+                    val px = (tool.xNorm / 1000f * currentScreen.widthPx).toInt()
+                    val py = (tool.yNorm / 1000f * currentScreen.heightPx).toInt()
+                    val stepDesc = "Double tap (${tool.xNorm}, ${tool.yNorm})"
+                    addStep(stepDesc)
+                    if (!confirmStepIfRequired(stepDesc, currentScreen.packageName)) {
+                        return cancelledResult(steps, startedAt)
+                    }
+                    svc.performDoubleTapAt(px, py)
+                    delay(450L)
+                }
+
                 is AgentActionTool.TypeText -> {
                     val target = currentScreen.controls.firstOrNull { it.refId == tool.refId }
                     if (target == null || target.isPassword) {
@@ -533,9 +735,7 @@ class DeviceAgentRunner(
                         if (!confirmStepIfRequired(stepDesc, currentScreen.packageName)) {
                             return cancelledResult(steps, startedAt)
                         }
-                        withContext(Dispatchers.Main) {
-                            svc.performTypeText(target, tool.text)
-                        }
+                        svc.performTypeText(target, tool.text, submit = tool.submit)
                         delay(450L)
                         if (tool.leave) {
                             return AgentTaskResult(
@@ -574,6 +774,14 @@ class DeviceAgentRunner(
                         svc.performGlobalNavigation(tool.key)
                     }
                     delay(650L)
+                }
+
+                is AgentActionTool.MediaControl -> {
+                    addStep("Media ${tool.action.name.lowercase()}")
+                    withContext(Dispatchers.Main) {
+                        svc.performMediaControl(tool.action)
+                    }
+                    delay(300L)
                 }
 
                 is AgentActionTool.AnnotatePoint -> {
