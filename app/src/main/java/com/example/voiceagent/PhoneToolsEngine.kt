@@ -375,7 +375,7 @@ object PhoneToolsEngine {
         val clean = rawInput.trim().trimEnd('?', '.', '!')
         // 1) "What time is it in Tokyo" / "Time in America/Toronto" / "UTC time"
         val currentMatch = Regex(
-            """^(?:what(?:'s| is) (?:the )?time(?: is it)? in|time in|current time in)\s+(.+)$""",
+            """^(?:what(?:'s|\s+is)?\s+(?:the\s+)?time(?:\s+is\s+it)?\s+in|time\s+in|current\s+time\s+in)\s+(.+)$""",
             RegexOption.IGNORE_CASE
         ).find(clean)
         if (currentMatch != null) {
@@ -515,7 +515,7 @@ object PhoneToolsEngine {
     )
 
     fun wantsEmailDraft(text: String): Boolean =
-        Regex("""^(?:please\s+)?(?:draft|write|compose)\s+(?:a\s+|an\s+|short\s+|warm\s+|quick\s+)?e?-?mail\b""", RegexOption.IGNORE_CASE)
+        Regex("""^(?:please\s+)?(?:draft|write|compose)\s+(?:a\s+|an\s+|short\s+|warm\s+|quick\s+)*e?-?mail\b""", RegexOption.IGNORE_CASE)
             .containsMatchIn(text.trim())
 
     fun findSystemDestination(rawInput: String): SystemDestination? {
