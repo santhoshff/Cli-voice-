@@ -202,7 +202,7 @@ class DeviceAgentRunner(
                 }
                 is LocalToolResult.AppOrSettings -> {
                     addStep("Opening ${local.label}")
-                    val confirmed = confirmStepIfRequired("Open ${local.label}", local.packageName)
+                    val confirmed = confirmStepIfRequired("Open ${local.label}", local.packageHint)
                     if (!confirmed) {
                         return AgentTaskResult(
                             spokenReply = "Cancelled opening ${local.label}.",
@@ -413,8 +413,9 @@ class DeviceAgentRunner(
                 )
             }
 
-            val proposal = DeviceAgentProtocol.parseProposal(rawReply).getOrElse {
-                // Retry once on malformed JSON
+            val proposal = DeviceAgentProtocol.parseProposal(rawReply).getOrNull()
+            if (proposal == null) {
+                // Retry on malformed JSON up to 3 times
                 repeatedProposalCount++
                 if (repeatedProposalCount >= 3) {
                     return AgentTaskResult(

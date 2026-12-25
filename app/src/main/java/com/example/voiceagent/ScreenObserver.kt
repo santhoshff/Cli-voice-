@@ -138,12 +138,14 @@ object ScreenUiDiff {
             .take(6)
         val stateChanges = buildList {
             for ((key, now) in currMap) {
-                val old = prevMap[key] ?: continue
-                val lbl = now.label.ifBlank { now.viewId }.ifBlank { continue }
-                if (old.checked != now.checked) add("$lbl checked=${now.checked}")
-                if (old.selected != now.selected) add("$lbl selected=${now.selected}")
-                if (old.currentValue != now.currentValue && !now.isPassword) {
-                    add("$lbl text=\"${now.currentValue.take(40)}\"")
+                val old = prevMap[key]
+                val lbl = now.label.ifBlank { now.viewId }
+                if (old != null && lbl.isNotBlank()) {
+                    if (old.checked != now.checked) add("$lbl checked=${now.checked}")
+                    if (old.selected != now.selected) add("$lbl selected=${now.selected}")
+                    if (old.currentValue != now.currentValue && !now.isPassword) {
+                        add("$lbl text=\"${now.currentValue.take(40)}\"")
+                    }
                 }
             }
         }.take(6)
