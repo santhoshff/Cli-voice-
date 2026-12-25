@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Luna AI</string>
+    <string name="luna_control_service_label">Luna AI Control</string>
+    <string name="luna_control_description">Lets Luna AI read visible screen controls, tap buttons, type text, and float Ask Luna over apps when you ask.</string>
+    <string name="luna_tile_label">Ask Luna</string>
+    <string name="luna_math_label">Luna Math</string>
+</resources>

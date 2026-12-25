@@ -89,7 +89,13 @@ data class AgentUiState(
     val isDictating: Boolean = false,
     val isLiveMode: Boolean = false,
     val reasoningLines: List<String> = emptyList(),
-    val latestCard: CanvasCard? = null
+    val latestCard: CanvasCard? = null,
+    val taskSteps: List<String> = emptyList(),
+    val taskDurationMs: Long = 0L,
+    val inkStrokes: List<InkStroke> = emptyList(),
+    val inkTitle: String = "",
+    val emailDraft: Pair<String, String>? = null,
+    val timerSeconds: Int? = null
 )
 
 data class ChatTurn(
@@ -133,6 +139,10 @@ class ReactiveAgentController(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val alwaysSpeakReplies: Boolean = false
 ) {
+    var asyncTaskHandler: (suspend (String) -> AgentTaskResult?)? = null
+    var onConversationRecorded: ((ConversationEntry) -> Unit)? = null
+    var onBargeInRequested: (() -> Unit)? = null
+
     private val _events = Channel<AgentEvent>(
         capacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
@@ -176,6 +186,95 @@ class ReactiveAgentController(
 
     fun interruptAndCancel() {
         emit(AgentEvent.BargeInInterrupt)
+    }
+
+    fun clearDisplayState() {
+        conversationHistory.clear()
+        _uiState.update {
+            it.copy(
+                userTranscript = "",
+                streamedReply = "",
+                reasoningLines = emptyList(),
+                latestCard = null,
+                taskSteps = emptyList(),
+                taskDurationMs = 0L,
+                inkStrokes = emptyList(),
+                inkTitle = "",
+                emailDraft = null,
+                timerSeconds = null
+            )
+        }
+    }
+
+    fun dismissEmailDraft() {
+        _uiState.update { it.copy(emailDraft = null) }
+    }
+
+    fun dismissTimerCard() {
+        _uiState.update { it.copy(timerSeconds = null) }
+    }
+
+    fun dismissInkCard() {
+        _uiState.update { it.copy(inkStrokes = emptyList(), inkTitle = "") }
+    }
+
+    fun loadConversationThread(thread: ConversationThread) {
+        conversationHistory.clear()
+        thread.messages.takeLast(10).forEach { msg ->
+            conversationHistory.addLast(ChatTurn("user", msg.question))
+            conversationHistory.addLast(ChatTurn("model", msg.reply))
+        }
+        while (conversationHistory.size > 10) conversationHistory.removeFirst()
+        val last = thread.messages.lastOrNull()
+        _uiState.update {
+            it.copy(
+                userTranscript = last?.question.orEmpty(),
+                streamedReply = last?.reply.orEmpty(),
+                isStreaming = false,
+                latestCard = null,
+                taskSteps = last?.steps.orEmpty(),
+                taskDurationMs = last?.durationMs ?: 0L,
+                inkStrokes = emptyList(),
+                emailDraft = null,
+                timerSeconds = null
+            )
+        }
+    }
+
+    fun recordOverlayResult(goal: String, result: AgentTaskResult) {
+        recordTurn("user", goal)
+        recordTurn("model", result.spokenReply)
+        onConversationRecorded?.invoke(
+            ConversationEntry(
+                question = goal,
+                reply = result.spokenReply,
+                isPhoneTask = result.steps.isNotEmpty(),
+                steps = result.steps,
+                durationMs = result.durationMs,
+                status = result.status
+            )
+        )
+        _uiState.update {
+            it.copy(
+                userTranscript = goal,
+                streamedReply = result.spokenReply,
+                taskSteps = result.steps,
+                taskDurationMs = result.durationMs,
+                inkStrokes = result.inkStrokes,
+                inkTitle = result.cardTitle ?: "",
+                emailDraft = result.emailDraft,
+                timerSeconds = result.timerSeconds,
+                latestCard = if (result.cardTitle != null && result.cardBody != null &&
+                    result.inkStrokes.isEmpty() && result.emailDraft == null && result.timerSeconds == null
+                ) CanvasCard(title = result.cardTitle, body = result.cardBody) else null
+            )
+        }
+        val speakAloud = alwaysSpeakReplies || _uiState.value.isLiveMode
+        if (speakAloud && result.spokenReply.isNotBlank()) {
+            speechSink?.stopNow()
+            speechSink?.onToken(result.spokenReply)
+            speechSink?.finishStream()
+        }
     }
 
     fun onSpeechPlaybackFinished() {
@@ -325,7 +424,13 @@ class ReactiveAgentController(
                 isDictating = false,
                 userTranscript = text,
                 streamedReply = "",
-                latestCard = null
+                latestCard = null,
+                taskSteps = emptyList(),
+                taskDurationMs = 0L,
+                inkStrokes = emptyList(),
+                inkTitle = "",
+                emailDraft = null,
+                timerSeconds = null
             )
         }
 
@@ -334,7 +439,76 @@ class ReactiveAgentController(
         if (actionReply != null) {
             recordTurn("user", text)
             recordTurn("model", actionReply)
+            onConversationRecorded?.invoke(ConversationEntry(question = text, reply = actionReply))
             streamReply(actionReply)
+            return
+        }
+
+        val taskHook = asyncTaskHandler
+        if (taskHook != null) {
+            activeWorkerJob?.cancel()
+            activeStreamJob?.cancel()
+            val taskId = UUID.randomUUID().toString()
+            activeTaskId = taskId
+            _uiState.update {
+                it.copy(
+                    agentState = AgentState.THINKING,
+                    statusLabel = "Thinking",
+                    orbLevel = 0.04f,
+                    reasoningLines = listOf(
+                        "Checking instant phone tools & timers…",
+                        "Inspecting active workspace & Accessibility screen…",
+                        "Loading enabled skills & learned route hints…",
+                        "Preparing next verified action…"
+                    )
+                )
+            }
+            activeWorkerJob = scope.launch(ioDispatcher) {
+                try {
+                    val result = taskHook(text)
+                    if (activeTaskId != taskId) return@launch
+                    activeTaskId = null
+                    if (result == null) {
+                        streamFromGateway(prompt = text)
+                        return@launch
+                    }
+                    recordTurn("user", text)
+                    recordTurn("model", result.spokenReply)
+                    onConversationRecorded?.invoke(
+                        ConversationEntry(
+                            question = text,
+                            reply = result.spokenReply,
+                            isPhoneTask = result.steps.isNotEmpty(),
+                            steps = result.steps,
+                            durationMs = result.durationMs,
+                            status = result.status
+                        )
+                    )
+                    val card = if (result.cardTitle != null && result.cardBody != null &&
+                        result.inkStrokes.isEmpty() && result.emailDraft == null && result.timerSeconds == null
+                    ) CanvasCard(title = result.cardTitle, body = result.cardBody) else null
+
+                    _uiState.update {
+                        it.copy(
+                            latestCard = card,
+                            taskSteps = result.steps,
+                            taskDurationMs = result.durationMs,
+                            inkStrokes = result.inkStrokes,
+                            inkTitle = result.cardTitle ?: "",
+                            emailDraft = result.emailDraft,
+                            timerSeconds = result.timerSeconds,
+                            reasoningLines = emptyList()
+                        )
+                    }
+                    streamReply(result.spokenReply)
+                } catch (_: CancellationException) {
+                    // Interrupted cleanly
+                } catch (t: Throwable) {
+                    if (activeTaskId != taskId) return@launch
+                    activeTaskId = null
+                    streamReply("Sorry, something went wrong: ${t.message ?: "unknown"}")
+                }
+            }
             return
         }
 
@@ -398,6 +572,7 @@ class ReactiveAgentController(
     private fun handleBargeIn() {
         awaitingSpeechPlayback = false
         speechSink?.stopNow()
+        onBargeInRequested?.invoke()
         activeStreamId++
         activeTaskId = null
         activeStreamJob?.cancel()
@@ -454,6 +629,7 @@ class ReactiveAgentController(
                 if (fullReply.isNotEmpty()) {
                     recordTurn("user", prompt)
                     recordTurn("model", fullReply)
+                    onConversationRecorded?.invoke(ConversationEntry(question = prompt, reply = fullReply))
                 }
                 if (speakAloud) speechSink?.finishStream()
                 emit(AgentEvent.StreamFinished(streamId = streamId))
@@ -640,11 +816,32 @@ fun CallScreen(
     updateStatus: String? = null,
     checkingUpdate: Boolean = false,
     onCheckUpdate: () -> Unit = {},
-    onInstallUpdate: () -> Unit = {}
+    onInstallUpdate: () -> Unit = {},
+    controlStore: AppControlStore? = null,
+    historyStore: ConversationHistoryStore? = null,
+    skillsStore: SkillsMemoryStore? = null,
+    agentRunner: DeviceAgentRunner? = null,
+    accessibilityConnected: Boolean = false
 ) {
     val ui by controller.uiState.collectAsState()
     var draft by remember { mutableStateOf("") }
     var showSettings by remember { mutableStateOf(false) }
+    var showDrawer by remember { mutableStateOf(false) }
+    var showPhoneControl by remember { mutableStateOf(false) }
+    var showSkills by remember { mutableStateOf(false) }
+    var showQuickTools by remember { mutableStateOf(false) }
+
+    val controlPrefs by (controlStore?.state ?: remember { MutableStateFlow(AppControlPreferences()) }).collectAsState()
+    val currentThread by (historyStore?.currentThread ?: remember { MutableStateFlow(ConversationThread()) }).collectAsState()
+    val savedThreads by (historyStore?.savedThreads ?: remember { MutableStateFlow(emptyList()) }).collectAsState()
+    val skills by (skillsStore?.skills ?: remember { MutableStateFlow(emptyList()) }).collectAsState()
+    val routes by (skillsStore?.routes ?: remember { MutableStateFlow(emptyList()) }).collectAsState()
+    val draftLesson by (skillsStore?.draftLesson ?: remember { MutableStateFlow(null) }).collectAsState()
+
+    val runnerRunning by (agentRunner?.isRunning ?: remember { MutableStateFlow(false) }).collectAsState()
+    val runnerPaused by (agentRunner?.isPaused ?: remember { MutableStateFlow(false) }).collectAsState()
+    val runnerSteps by (agentRunner?.liveSteps ?: remember { MutableStateFlow(emptyList()) }).collectAsState()
+    val pendingConfirmation by (agentRunner?.pendingConfirmation ?: remember { MutableStateFlow(null) }).collectAsState()
 
     val glassFill = Color.White.copy(alpha = 0.08f)
     val glassBorder = Color.White.copy(alpha = 0.14f)
@@ -672,38 +869,67 @@ fun CallScreen(
             ) {
                 AppLogoBadge(
                     remoteLogoUrl = remoteLogoUrl,
-                    configured = llmConfig.apiKey.isNotBlank(),
+                    configured = llmConfig.apiKey.isNotBlank() || llmConfig.provider == LlmProvider.CUSTOM,
                     onClick = { showSettings = true }
                 )
 
-                if (availableUpdate != null || updateProgress != null) {
-                    val badgeText = when {
-                        updateProgress != null -> "Updating ${(updateProgress * 100).toInt()}%"
-                        availableUpdate != null -> "Update v${availableUpdate.versionName}"
-                        else -> ""
+                WorkspaceModePill(
+                    mode = controlPrefs.workspaceMode,
+                    accessibilityConnected = accessibilityConnected,
+                    onSelect = { nextMode ->
+                        controlStore?.update { it.copy(workspaceMode = nextMode) }
+                        if (nextMode == WorkspaceMode.WATCH && !accessibilityConnected) {
+                            showPhoneControl = true
+                        }
                     }
+                )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (availableUpdate != null || updateProgress != null) {
+                        val badgeText = when {
+                            updateProgress != null -> "Updating ${(updateProgress * 100).toInt()}%"
+                            availableUpdate != null -> "v${availableUpdate.versionName}"
+                            else -> ""
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = Color(0xFF22D3EE).copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = 0.55f)),
+                            modifier = Modifier.clickable(
+                                enabled = updateProgress == null,
+                                role = Role.Button,
+                                onClick = onInstallUpdate
+                            )
+                        ) {
+                            Text(
+                                text = badgeText,
+                                color = Color(0xFFECFEFF),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
                     Surface(
                         shape = CircleShape,
-                        color = Color(0xFF22D3EE).copy(alpha = 0.18f),
-                        border = BorderStroke(1.dp, Color(0xFF22D3EE).copy(alpha = 0.55f)),
-                        modifier = Modifier.clickable(
-                            enabled = updateProgress == null,
-                            role = Role.Button,
-                            onClick = onInstallUpdate
-                        )
+                        color = glassFill,
+                        border = BorderStroke(1.dp, glassBorder),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clickable(role = Role.Button) { showDrawer = true }
                     ) {
-                        Text(
-                            text = badgeText,
-                            color = Color(0xFFECFEFF),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("☰", color = Color.White, fontSize = 16.sp)
+                        }
                     }
                 }
             }
 
-            Spacer(Modifier.weight(0.28f))
+            Spacer(Modifier.weight(0.24f))
 
             // Pure glowing ThoughtOrb directly in the center (no outer ring overlay)
             ThoughtOrbAuto(
@@ -735,9 +961,9 @@ fun CallScreen(
                 }
             }
 
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(18.dp))
 
-            // Live streaming response + TextReveal empty state / cards
+            // Live streaming response + Freedive step receipts / interactive tools
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -746,14 +972,52 @@ fun CallScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (ui.userTranscript.isBlank() && ui.streamedReply.isBlank() && ui.latestCard == null && ui.agentState != AgentState.THINKING) {
+                pendingConfirmation?.let { confirm ->
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = Color(0xFF172033),
+                        border = BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.65f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(confirm.title, color = Color(0xFFFBBF24), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            Text(confirm.description, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = confirm.onCancel, modifier = Modifier.weight(1f)) { Text("Stop") }
+                                Button(onClick = confirm.onConfirm, modifier = Modifier.weight(1f)) { Text("Confirm Step") }
+                            }
+                        }
+                    }
+                }
+
+                val activeSteps = if (runnerRunning && runnerSteps.isNotEmpty()) runnerSteps else ui.taskSteps
+                if (runnerRunning || activeSteps.isNotEmpty()) {
+                    StepTimelineCard(
+                        steps = activeSteps,
+                        isRunning = runnerRunning,
+                        isPaused = runnerPaused,
+                        durationMs = ui.taskDurationMs,
+                        onTogglePause = { agentRunner?.togglePause() },
+                        onStop = {
+                            agentRunner?.stopNow()
+                            controller.interruptAndCancel()
+                        }
+                    )
+                }
+
+                if (ui.userTranscript.isBlank() && ui.streamedReply.isBlank() && ui.latestCard == null &&
+                    ui.agentState != AgentState.THINKING && ui.inkStrokes.isEmpty() && ui.emailDraft == null && ui.timerSeconds == null
+                ) {
+                    val hasAnyKey = llmConfig.apiKey.isNotBlank() || llmConfig.provider == LlmProvider.CUSTOM
                     TextReveal(
-                        text = if (llmConfig.apiKey.isBlank()) {
+                        text = if (!hasAnyKey) {
                             "Tap the logo to connect your API key."
+                        } else if (controlPrefs.workspaceMode == WorkspaceMode.WATCH && !accessibilityConnected) {
+                            "Enable Accessibility in Menu to control apps."
                         } else {
                             "Ready when you are."
                         },
-                        highlights = if (llmConfig.apiKey.isBlank()) listOf("logo") else listOf("Ready"),
+                        highlights = if (!hasAnyKey) listOf("logo") else if (controlPrefs.workspaceMode == WorkspaceMode.WATCH && !accessibilityConnected) listOf("Accessibility") else listOf("Ready"),
                         preset = RevealPreset.RISE,
                         textAlign = TextAlign.Center,
                         color = Color.White.copy(alpha = 0.88f),
@@ -804,6 +1068,29 @@ fun CallScreen(
                     )
                 }
 
+                ui.emailDraft?.let { (subj, body) ->
+                    EmailDraftActionCard(
+                        subject = subj,
+                        body = body,
+                        onDismiss = { controller.dismissEmailDraft() }
+                    )
+                }
+
+                ui.timerSeconds?.let { sec ->
+                    CountdownTimerCard(
+                        totalSeconds = sec,
+                        onDismiss = { controller.dismissTimerCard() }
+                    )
+                }
+
+                if (ui.inkStrokes.isNotEmpty()) {
+                    InkSketchCard(
+                        strokes = ui.inkStrokes,
+                        title = ui.inkTitle.ifBlank { "Luna Sketch" },
+                        onDismiss = { controller.dismissInkCard() }
+                    )
+                }
+
                 ui.latestCard?.let { card ->
                     Surface(
                         shape = RoundedCornerShape(18.dp),
@@ -845,7 +1132,10 @@ fun CallScreen(
                     onValueChange = { draft = it },
                     modifier = Modifier.weight(1f),
                     placeholder = {
-                        Text("Talk or type…", color = Color.White.copy(alpha = 0.45f))
+                        Text(
+                            if (controlPrefs.workspaceMode == WorkspaceMode.WATCH) "Ask Luna or control apps…" else "Talk or type…",
+                            color = Color.White.copy(alpha = 0.45f)
+                        )
                     },
                     singleLine = true,
                     colors = TextFieldDefaults.colors(
@@ -865,8 +1155,11 @@ fun CallScreen(
                     }) {
                         Text("Send", color = Color.White)
                     }
-                } else if (!ui.isLiveMode && (ui.agentState == AgentState.THINKING || ui.agentState == AgentState.SPEAKING)) {
-                    TextButton(onClick = { controller.interruptAndCancel() }) {
+                } else if (runnerRunning || (!ui.isLiveMode && (ui.agentState == AgentState.THINKING || ui.agentState == AgentState.SPEAKING))) {
+                    TextButton(onClick = {
+                        agentRunner?.stopNow()
+                        controller.interruptAndCancel()
+                    }) {
                         Text("Stop", color = Color(0xFFFF6B6B))
                     }
                 }
@@ -881,6 +1174,62 @@ fun CallScreen(
                     onClick = onLiveToggle
                 )
             }
+        }
+
+        if (showDrawer) {
+            WorkspaceDrawerDialog(
+                currentThread = currentThread,
+                savedThreads = savedThreads,
+                accessibilityConnected = accessibilityConnected,
+                onNewChat = { temp ->
+                    historyStore?.startNewChat(temporary = temp)
+                    controller.clearDisplayState()
+                },
+                onSelectThread = { id ->
+                    historyStore?.selectThread(id)
+                    historyStore?.currentThread?.value?.let { controller.loadConversationThread(it) }
+                },
+                onDeleteThread = { id -> historyStore?.deleteThread(id) },
+                onOpenPhoneControl = { showPhoneControl = true },
+                onOpenSkills = { showSkills = true },
+                onOpenQuickTools = { showQuickTools = true },
+                onOpenModelVoice = { showSettings = true },
+                onDismiss = { showDrawer = false }
+            )
+        }
+
+        if (showPhoneControl) {
+            PhoneControlSetupDialog(
+                prefs = controlPrefs,
+                accessibilityConnected = accessibilityConnected,
+                onUpdatePrefs = { transform -> controlStore?.update(transform) },
+                onDismiss = { showPhoneControl = false }
+            )
+        }
+
+        if (showSkills) {
+            SkillsAndMemoryDialog(
+                prefs = controlPrefs,
+                skills = skills,
+                routes = routes,
+                draftLesson = draftLesson,
+                onUpdatePrefs = { transform -> controlStore?.update(transform) },
+                onSaveSkill = { sk -> skillsStore?.saveSkill(sk) },
+                onToggleSkill = { id, en -> skillsStore?.toggleSkill(id, en) },
+                onDeleteSkill = { id -> skillsStore?.deleteSkill(id) },
+                onDismissDraft = { skillsStore?.dismissDraftLesson() },
+                onTogglePauseAppRoutes = { pkg, p -> skillsStore?.togglePauseAppRoutes(pkg, p) },
+                onForgetAppRoutes = { pkg -> skillsStore?.forgetAppRoutes(pkg) },
+                onClearAll = { skillsStore?.clearAll() },
+                onDismiss = { showSkills = false }
+            )
+        }
+
+        if (showQuickTools) {
+            QuickToolsCatalogDialog(
+                onRunCommand = { cmd -> controller.submitVoiceOrText(cmd) },
+                onDismiss = { showQuickTools = false }
+            )
         }
 
         if (showSettings) {
@@ -1214,34 +1563,36 @@ fun LlmSettingsDialog(
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White.copy(alpha = 0.7f)
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    LlmProvider.entries.forEach { p ->
-                        val selected = p == provider
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) Color(0xFF2B5CFF) else Color.White.copy(alpha = 0.08f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = if (selected) 0.5f else 0.14f)),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable(role = Role.Button) {
-                                    if (provider != p) {
-                                        if (model == provider.defaultModel) model = p.defaultModel
-                                        if (baseUrl == provider.defaultBaseUrl) baseUrl = p.defaultBaseUrl
-                                        provider = p
-                                        detectStatus = null
+                LlmProvider.entries.chunked(3).forEach { rowProviders ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowProviders.forEach { p ->
+                            val selected = p == provider
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) Color(0xFF2B5CFF) else Color.White.copy(alpha = 0.08f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = if (selected) 0.5f else 0.14f)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(role = Role.Button) {
+                                        if (provider != p) {
+                                            if (model == provider.defaultModel) model = p.defaultModel
+                                            if (baseUrl == provider.defaultBaseUrl) baseUrl = p.defaultBaseUrl
+                                            provider = p
+                                            detectStatus = null
+                                        }
                                     }
-                                }
-                        ) {
-                            Text(
-                                text = p.displayName,
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp)
-                            )
+                            ) {
+                                Text(
+                                    text = p.displayName,
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1252,8 +1603,8 @@ fun LlmSettingsDialog(
                         apiKey = it
                         detectStatus = null
                     },
-                    label = { Text("Paste API Key") },
-                    placeholder = { Text("AIza... or sk-...") },
+                    label = { Text(if (provider == LlmProvider.CUSTOM) "API Key (optional for local 127.0.0.1)" else "Paste API Key") },
+                    placeholder = { Text("AIza... / sk-ant-... / sk-...") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1309,11 +1660,7 @@ fun LlmSettingsDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                val quickModels = if (provider == LlmProvider.GEMINI) {
-                    listOf("gemini-3.5-flash-lite", "gemini-3.5-flash")
-                } else {
-                    listOf("gpt-4o-mini", "gpt-4.1-mini")
-                }
+                val quickModels = provider.suggestedModels.take(2)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)

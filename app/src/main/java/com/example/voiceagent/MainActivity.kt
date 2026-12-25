@@ -1,6 +1,7 @@
 package com.example.voiceagent
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.speech.SpeechRecognizer
@@ -13,33 +14,60 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val initialPendingGoal = intent?.getStringExtra("luna_pending_goal")?.trim().orEmpty()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                VoiceAgentRoot()
+                VoiceAgentRoot(initialPendingGoal = initialPendingGoal)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
     }
 }
 
 @Composable
-private fun VoiceAgentRoot() {
+private fun VoiceAgentRoot(initialPendingGoal: String = "") {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     val settingsStore = remember(context) {
         LlmSettingsStore(context = context, buildTimeGeminiKey = BuildConfig.GEMINI_API_KEY)
     }
+    val controlStore = remember(context) { AppControlStore(context) }
+    val historyStore = remember(context) { ConversationHistoryStore(context) }
+    val skillsStore = remember(context) { SkillsMemoryStore(context) }
+
+    val agentRunner = remember(context, scope, settingsStore, controlStore, skillsStore, historyStore) {
+        DeviceAgentRunner(
+            context = context,
+            scope = scope,
+            settingsStore = settingsStore,
+            controlStore = controlStore,
+            skillsStore = skillsStore,
+            historyStore = historyStore
+        )
+    }
+
+    val accessibilityConnected by LunaControlService.connected.collectAsState()
     val llmConfig by settingsStore.config.collectAsState()
 
     val controller = remember(scope, settingsStore) {
@@ -62,6 +90,21 @@ private fun VoiceAgentRoot() {
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateProgress by remember { mutableStateOf<Float?>(null) }
     var updateStatus by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> LunaControlService.setAppForeground(true)
+                Lifecycle.Event.ON_PAUSE -> LunaControlService.setAppForeground(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            LunaControlService.setAppForeground(false)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     fun checkUpdates(showUpToDateMessage: Boolean) {
         if (checkingUpdate) return
@@ -160,10 +203,42 @@ private fun VoiceAgentRoot() {
         ).also { bridgeHolder[0] = it }
     }
 
-    LaunchedEffect(controller, tts, context) {
+    LaunchedEffect(controller, tts, context, agentRunner, historyStore) {
         controller.speechSink = tts
-        controller.deviceActionHandler = { utterance ->
-            AndroidAppLauncher.tryHandleOpenCommand(context, utterance)
+        controller.deviceActionHandler = null
+        controller.asyncTaskHandler = { utterance ->
+            if (agentRunner.shouldHandleAsAgentTask(utterance)) {
+                agentRunner.executeGoal(utterance, fromOverlay = false)
+            } else {
+                null
+            }
+        }
+        controller.onConversationRecorded = { entry ->
+            historyStore.appendEntry(entry)
+        }
+        controller.onBargeInRequested = {
+            agentRunner.stopNow()
+        }
+        LunaControlService.bindTaskCallbacks(
+            onSubmitGoal = { goal, _ ->
+                scope.launch(Dispatchers.IO) {
+                    val result = agentRunner.executeGoal(goal, fromOverlay = true)
+                    withContext(Dispatchers.Main.immediate) {
+                        controller.recordOverlayResult(goal, result)
+                    }
+                }
+            },
+            onStopRequested = {
+                agentRunner.stopNow()
+                controller.interruptAndCancel()
+            },
+            onPauseToggle = { agentRunner.togglePause() }
+        )
+    }
+
+    LaunchedEffect(initialPendingGoal) {
+        if (initialPendingGoal.isNotBlank()) {
+            controller.submitVoiceOrText(initialPendingGoal)
         }
     }
 
@@ -206,6 +281,7 @@ private fun VoiceAgentRoot() {
     DisposableEffect(Unit) {
         onDispose {
             reopenMicJob[0]?.cancel()
+            agentRunner.stopNow()
             stopGeminiLive()
             speechBridge.destroy()
             tts.shutdown()
@@ -252,6 +328,30 @@ private fun VoiceAgentRoot() {
                     stopGeminiLive()
                     controller.reportLiveError(message)
                 }
+            },
+            onFunctionTool = { name, args ->
+                when (name) {
+                    "control_phone" -> {
+                        val goal = args.optString("goal").trim()
+                        if (goal.isBlank()) "No goal supplied."
+                        else withContext(Dispatchers.IO) {
+                            agentRunner.executeGoal(goal, fromOverlay = LunaControlService.current != null).spokenReply
+                        }
+                    }
+                    "inspect_screen" -> {
+                        withContext(Dispatchers.IO) {
+                            agentRunner.executeGoal("inspect screen", fromOverlay = false).spokenReply
+                        }
+                    }
+                    "phone_tool" -> {
+                        val query = args.optString("query").trim()
+                        if (query.isBlank()) "No query supplied."
+                        else withContext(Dispatchers.IO) {
+                            agentRunner.executeGoal(query, fromOverlay = false).spokenReply
+                        }
+                    }
+                    else -> "Tool $name handled."
+                }
             }
         )
         liveSession = session
@@ -274,6 +374,11 @@ private fun VoiceAgentRoot() {
         checkingUpdate = checkingUpdate,
         onCheckUpdate = { checkUpdates(showUpToDateMessage = true) },
         onInstallUpdate = { installAvailableUpdate() },
+        controlStore = controlStore,
+        historyStore = historyStore,
+        skillsStore = skillsStore,
+        agentRunner = agentRunner,
+        accessibilityConnected = accessibilityConnected,
         onMicClick = {
             withMicPermission {
                 reopenMicJob[0]?.cancel()

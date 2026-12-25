@@ -55,16 +55,47 @@ enum class VoicePreset(
     KAVIN("Kavin", "Male • Calm", false, 0.94f, 0.95f, "Hey Sandy, I'm Kavin — tell me what you need.")
 }
 
-enum class LlmProvider(val displayName: String, val defaultBaseUrl: String, val defaultModel: String) {
+enum class LlmProvider(
+    val displayName: String,
+    val defaultBaseUrl: String,
+    val defaultModel: String,
+    val suggestedModels: List<String> = listOf(defaultModel)
+) {
     GEMINI(
         displayName = "Gemini",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/models",
-        defaultModel = "gemini-3.5-flash-lite"
+        defaultModel = "gemini-3.5-flash-lite",
+        suggestedModels = listOf("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash")
     ),
     OPENAI_COMPAT(
-        displayName = "OpenAI / Custom",
+        displayName = "OpenAI",
         defaultBaseUrl = "https://api.openai.com/v1",
-        defaultModel = "gpt-4o-mini"
+        defaultModel = "gpt-4o-mini",
+        suggestedModels = listOf("gpt-4o-mini", "gpt-4.1-mini", "gpt-4o")
+    ),
+    ANTHROPIC(
+        displayName = "Claude",
+        defaultBaseUrl = "https://api.anthropic.com/v1",
+        defaultModel = "claude-sonnet-4-5",
+        suggestedModels = listOf("claude-sonnet-4-5", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest")
+    ),
+    OPENROUTER(
+        displayName = "OpenRouter",
+        defaultBaseUrl = "https://openrouter.ai/api/v1",
+        defaultModel = "openai/gpt-4o-mini",
+        suggestedModels = listOf("openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet", "qwen/qwen3.5-plus")
+    ),
+    DEEPSEEK(
+        displayName = "DeepSeek",
+        defaultBaseUrl = "https://api.deepseek.com/v1",
+        defaultModel = "deepseek-chat",
+        suggestedModels = listOf("deepseek-chat", "deepseek-reasoner")
+    ),
+    CUSTOM(
+        displayName = "Custom",
+        defaultBaseUrl = "http://127.0.0.1:11434/v1",
+        defaultModel = "qwen2.5:7b",
+        suggestedModels = listOf("qwen2.5:7b", "qwen3.5:4b", "llama3.2")
     )
 }
 
@@ -78,7 +109,7 @@ data class LlmConfig(
 
 /**
  * Persists user-configured LLM credentials, endpoint settings, and voice preset locally in SharedPreferences
- * so the installed APK can connect to Gemini or any OpenAI-compatible server without rebuilding.
+ * so the installed APK can connect to Gemini, Claude, OpenAI, OpenRouter, DeepSeek, or local servers without rebuilding.
  */
 class LlmSettingsStore(
     context: Context,
@@ -93,7 +124,7 @@ class LlmSettingsStore(
         val providerName = prefs.getString("provider", LlmProvider.GEMINI.name) ?: LlmProvider.GEMINI.name
         val provider = runCatching { LlmProvider.valueOf(providerName) }.getOrDefault(LlmProvider.GEMINI)
         val savedKey = prefs.getString("api_key", "") ?: ""
-        val effectiveKey = savedKey.ifBlank { buildTimeGeminiKey }
+        val effectiveKey = savedKey.ifBlank { if (provider == LlmProvider.GEMINI) buildTimeGeminiKey else "" }
         val rawModel = prefs.getString("model", provider.defaultModel)?.ifBlank { provider.defaultModel } ?: provider.defaultModel
         val model = if (provider == LlmProvider.GEMINI && rawModel == "gemini-2.5-flash") {
             "gemini-3.5-flash-lite"
@@ -125,7 +156,7 @@ class LlmSettingsStore(
 }
 
 /**
- * Dynamically routes prompts to Gemini SSE or OpenAI-compatible SSE based on [LlmSettingsStore].
+ * Dynamically routes prompts to Gemini, Anthropic Claude, or OpenAI-compatible SSE endpoints based on [LlmSettingsStore].
  */
 class ConfigurableModelGateway(
     private val settings: LlmSettingsStore
@@ -133,12 +164,12 @@ class ConfigurableModelGateway(
 
     override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> {
         val cfg = settings.config.value
-        val isCustomLocal = cfg.provider == LlmProvider.OPENAI_COMPAT &&
-            cfg.baseUrl != LlmProvider.OPENAI_COMPAT.defaultBaseUrl
+        val isCustomLocal = cfg.provider == LlmProvider.CUSTOM ||
+            (cfg.provider == LlmProvider.OPENAI_COMPAT && cfg.baseUrl != LlmProvider.OPENAI_COMPAT.defaultBaseUrl)
 
         if (cfg.apiKey.isBlank() && !isCustomLocal) {
             return flow {
-                val msg = "No API key set yet. Tap the app logo at the top-left to paste your Gemini or OpenAI-compatible key."
+                val msg = "No API key set yet. Tap the app logo at the top-left to connect Gemini, Claude, OpenAI, OpenRouter, or a local server."
                 msg.split(" ").forEachIndexed { idx, w ->
                     emit(if (idx == 0) w else " $w")
                     delay(40)
@@ -153,7 +184,16 @@ class ConfigurableModelGateway(
                 baseUrl = cfg.baseUrl
             ).streamResponse(prompt, history)
 
-            LlmProvider.OPENAI_COMPAT -> OpenAiCompatSseModelGateway(
+            LlmProvider.ANTHROPIC -> AnthropicSseModelGateway(
+                model = cfg.model,
+                apiKeyProvider = { settings.config.value.apiKey },
+                baseUrl = cfg.baseUrl
+            ).streamResponse(prompt, history)
+
+            LlmProvider.OPENAI_COMPAT,
+            LlmProvider.OPENROUTER,
+            LlmProvider.DEEPSEEK,
+            LlmProvider.CUSTOM -> OpenAiCompatSseModelGateway(
                 model = cfg.model,
                 apiKeyProvider = { settings.config.value.apiKey },
                 baseUrl = cfg.baseUrl
@@ -298,6 +338,265 @@ class OpenAiCompatSseModelGateway(
 
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
+
+/**
+ * Streams live text deltas from Anthropic's `/messages` SSE API (`x-api-key` + `anthropic-version`).
+ */
+class AnthropicSseModelGateway(
+    private val model: String,
+    private val apiKeyProvider: () -> String,
+    private val baseUrl: String = LlmProvider.ANTHROPIC.defaultBaseUrl,
+    private val client: OkHttpClient = SharedHttp.client
+) : StreamingModelGateway {
+
+    override fun streamResponse(prompt: String, history: List<ChatTurn>): Flow<String> = flow {
+        val cleanBase = baseUrl.trimEnd('/')
+        val endpoint = if (cleanBase.endsWith("/messages")) cleanBase else "$cleanBase/messages"
+
+        val messages = JSONArray()
+        history.forEach { turn ->
+            messages.put(
+                JSONObject()
+                    .put("role", if (turn.role == "model") "assistant" else "user")
+                    .put("content", turn.text)
+            )
+        }
+        messages.put(JSONObject().put("role", "user").put("content", prompt))
+
+        val payload = JSONObject()
+            .put("model", model)
+            .put("max_tokens", 1024)
+            .put("system", VOICE_SYSTEM_PROMPT)
+            .put("stream", true)
+            .put("messages", messages)
+
+        val request = Request.Builder()
+            .url(endpoint)
+            .header("x-api-key", apiKeyProvider())
+            .header("anthropic-version", "2023-06-01")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val err = response.body?.string()
+                throw IllegalStateException(extractApiErrorMessage(response.code, err))
+            }
+
+            val source = response.body?.source() ?: return@use
+            while (currentCoroutineContext().isActive) {
+                val line = source.readUtf8Line() ?: break
+                if (!line.startsWith("data:")) continue
+                val jsonStr = line.removePrefix("data:").trim()
+                if (jsonStr.isEmpty()) continue
+                val root = runCatching { JSONObject(jsonStr) }.getOrNull() ?: continue
+                if (root.optString("type") == "content_block_delta") {
+                    val delta = root.optJSONObject("delta")?.optString("text").orEmpty()
+                    if (delta.isNotEmpty()) emit(delta)
+                }
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private companion object {
+        val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
+
+/**
+ * Single-turn completion client (supports optional JPEG base64 screenshots) for device-control
+ * planning and email draft generation across Gemini, Claude, OpenAI, OpenRouter, DeepSeek, and Custom servers.
+ */
+object MultimodalPlannerClient {
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    suspend fun requestCompletion(
+        config: LlmConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        screenshotJpegBase64: String? = null,
+        maxTokens: Int = 1024,
+        client: OkHttpClient = SharedHttp.client
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val isLocalNoKey = config.provider == LlmProvider.CUSTOM ||
+                (config.provider == LlmProvider.OPENAI_COMPAT && config.baseUrl != LlmProvider.OPENAI_COMPAT.defaultBaseUrl)
+            if (config.apiKey.isBlank() && !isLocalNoKey) {
+                error("API key is not configured yet.")
+            }
+
+            when (config.provider) {
+                LlmProvider.GEMINI -> callGemini(config, systemPrompt, userPrompt, screenshotJpegBase64, maxTokens, client)
+                LlmProvider.ANTHROPIC -> callAnthropic(config, systemPrompt, userPrompt, screenshotJpegBase64, maxTokens, client)
+                LlmProvider.OPENAI_COMPAT,
+                LlmProvider.OPENROUTER,
+                LlmProvider.DEEPSEEK,
+                LlmProvider.CUSTOM -> callOpenAiCompat(config, systemPrompt, userPrompt, screenshotJpegBase64, maxTokens, client)
+            }
+        }
+    }
+
+    private fun callGemini(
+        config: LlmConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        screenshotBase64: String?,
+        maxTokens: Int,
+        client: OkHttpClient
+    ): String {
+        val endpoint = "${config.baseUrl.trimEnd('/')}/${config.model}:generateContent"
+        val parts = JSONArray().put(JSONObject().put("text", userPrompt))
+        if (!screenshotBase64.isNullOrBlank()) {
+            parts.put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", screenshotBase64)
+                )
+            )
+        }
+        val payload = JSONObject()
+            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put("generationConfig", JSONObject().put("maxOutputTokens", maxTokens).put("temperature", 0.2))
+
+        val req = Request.Builder()
+            .url(endpoint)
+            .header("x-goog-api-key", config.apiKey)
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error(extractApiErrorMessage(resp.code, raw))
+            val root = JSONObject(raw)
+            val cand = root.optJSONArray("candidates")?.optJSONObject(0) ?: error("No candidate returned.")
+            val resParts = cand.optJSONObject("content")?.optJSONArray("parts") ?: error("Empty model response.")
+            return buildString {
+                for (i in 0 until resParts.length()) {
+                    val p = resParts.optJSONObject(i) ?: continue
+                    if (!p.optBoolean("thought", false)) {
+                        append(p.optString("text"))
+                    }
+                }
+            }.trim()
+        }
+    }
+
+    private fun callAnthropic(
+        config: LlmConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        screenshotBase64: String?,
+        maxTokens: Int,
+        client: OkHttpClient
+    ): String {
+        val cleanBase = config.baseUrl.trimEnd('/')
+        val endpoint = if (cleanBase.endsWith("/messages")) cleanBase else "$cleanBase/messages"
+        val contentArr = JSONArray()
+        if (!screenshotBase64.isNullOrBlank()) {
+            contentArr.put(
+                JSONObject()
+                    .put("type", "image")
+                    .put(
+                        "source",
+                        JSONObject()
+                            .put("type", "base64")
+                            .put("media_type", "image/jpeg")
+                            .put("data", screenshotBase64)
+                    )
+            )
+        }
+        contentArr.put(JSONObject().put("type", "text").put("text", userPrompt))
+
+        val payload = JSONObject()
+            .put("model", config.model)
+            .put("max_tokens", maxTokens)
+            .put("temperature", 0.2)
+            .put("system", systemPrompt)
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentArr)))
+
+        val req = Request.Builder()
+            .url(endpoint)
+            .header("x-api-key", config.apiKey)
+            .header("anthropic-version", "2023-06-01")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error(extractApiErrorMessage(resp.code, raw))
+            val blocks = JSONObject(raw).optJSONArray("content") ?: error("Empty Claude response.")
+            return buildString {
+                for (i in 0 until blocks.length()) {
+                    val b = blocks.optJSONObject(i) ?: continue
+                    if (b.optString("type") == "text") append(b.optString("text"))
+                }
+            }.trim()
+        }
+    }
+
+    private fun callOpenAiCompat(
+        config: LlmConfig,
+        systemPrompt: String,
+        userPrompt: String,
+        screenshotBase64: String?,
+        maxTokens: Int,
+        client: OkHttpClient
+    ): String {
+        val cleanBase = config.baseUrl.trimEnd('/')
+        val endpoint = if (cleanBase.endsWith("/chat/completions")) cleanBase else "$cleanBase/chat/completions"
+
+        val userContent: Any = if (screenshotBase64.isNullOrBlank()) {
+            userPrompt
+        } else {
+            JSONArray()
+                .put(JSONObject().put("type", "text").put("text", userPrompt))
+                .put(
+                    JSONObject()
+                        .put("type", "image_url")
+                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64"))
+                )
+        }
+
+        val messages = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", systemPrompt))
+            .put(JSONObject().put("role", "user").put("content", userContent))
+
+        val payload = JSONObject()
+            .put("model", config.model)
+            .put("stream", false)
+            .put("temperature", 0.2)
+            .put("max_tokens", maxTokens)
+            .put("messages", messages)
+
+        val builder = Request.Builder()
+            .url(endpoint)
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+        if (config.apiKey.isNotBlank()) {
+            builder.header("Authorization", "Bearer ${config.apiKey}")
+        }
+
+        client.newCall(builder.build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error(extractApiErrorMessage(resp.code, raw))
+            val choices = JSONObject(raw).optJSONArray("choices") ?: error("Empty choices in response.")
+            return choices.optJSONObject(0)?.optJSONObject("message")?.optString("content").orEmpty().trim()
+        }
+    }
+
+    suspend fun requestEmailDraft(config: LlmConfig, prompt: String): Result<Pair<String, String>> {
+        val system = "Write a clear, natural email draft matching the user's request. Return ONLY JSON: {\"subject\":\"...\",\"body\":\"...\"} with no extra commentary."
+        return requestCompletion(config, system, prompt, screenshotJpegBase64 = null, maxTokens = 700).mapCatching { raw ->
+            val json = DeviceAgentProtocol.extractJsonObject(raw) ?: error("Invalid draft format")
+            val obj = JSONObject(json)
+            val subj = obj.optString("subject").trim().ifBlank { "Draft" }
+            val body = obj.optString("body").trim().ifBlank { raw }
+            subj to body
+        }
     }
 }
 

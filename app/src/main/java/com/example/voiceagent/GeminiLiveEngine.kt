@@ -33,6 +33,7 @@ sealed interface LiveServerEvent {
     data object Interrupted : LiveServerEvent
     data object TurnComplete : LiveServerEvent
     data class OpenAppToolCall(val callId: String, val appName: String) : LiveServerEvent
+    data class FunctionToolCall(val callId: String, val name: String, val args: JSONObject) : LiveServerEvent
     data class Error(val message: String) : LiveServerEvent
 }
 
@@ -55,7 +56,8 @@ object GeminiLiveProtocol {
             "Sound like a real person talking over voice — use natural contractions, relaxed phrasing, and warm conversational rhythm, never stiff or scripted. " +
             "Keep replies concise (1 or 2 crisp sentences unless asked for more) with NO markdown or formatting. " +
             "Match the user's language (natural English or casual everyday spoken Tamil/Tanglish — never stiff formal literary Tamil). " +
-            "If the user asks to open an installed app like Instagram or YouTube, call open_app immediately."
+            "If the user asks to open an installed app like Instagram or YouTube, call open_app immediately. " +
+            "If the user asks to perform multi-step actions inside an app, tap/type/scroll, draw/circle on screen, check what is on screen, or run math/timers/device checks, call control_phone, inspect_screen, or phone_tool."
 
     val FALLBACK_LIVE_MODELS = listOf(
         "gemini-2.5-flash-native-audio-preview-12-2025",
@@ -149,10 +151,62 @@ object GeminiLiveProtocol {
                         )
                         .put("required", JSONArray().put("app_name"))
                 )
+            val controlPhoneDecl = JSONObject()
+                .put("name", "control_phone")
+                .put("description", "Operates apps via Android Accessibility (tap buttons, navigate tabs, type, scroll, answer questions about the active screen, circle controls, or sketch drawings).")
+                .put(
+                    "parameters",
+                    JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject().put(
+                                "goal",
+                                JSONObject()
+                                    .put("type", "STRING")
+                                    .put("description", "Full user request, e.g. 'Open Clock and go to Stopwatch' or 'Circle the search button'.")
+                            )
+                        )
+                        .put("required", JSONArray().put("goal"))
+                )
+            val inspectScreenDecl = JSONObject()
+                .put("name", "inspect_screen")
+                .put("description", "Reads visible app labels, rows, and UI controls currently on the phone screen.")
+                .put(
+                    "parameters",
+                    JSONObject()
+                        .put("type", "OBJECT")
+                        .put("properties", JSONObject())
+                )
+            val phoneToolDecl = JSONObject()
+                .put("name", "phone_tool")
+                .put("description", "Runs instant local math, unit conversions, world clock checks, device battery/storage/time checks, timers, or Android settings links.")
+                .put(
+                    "parameters",
+                    JSONObject()
+                        .put("type", "OBJECT")
+                        .put(
+                            "properties",
+                            JSONObject().put(
+                                "query",
+                                JSONObject()
+                                    .put("type", "STRING")
+                                    .put("description", "Exact expression or phone command, e.g. '5 miles to km' or 'Set a timer for 5 minutes'.")
+                            )
+                        )
+                        .put("required", JSONArray().put("query"))
+                )
             setup.put(
                 "tools",
                 JSONArray().put(
-                    JSONObject().put("functionDeclarations", JSONArray().put(openAppDecl))
+                    JSONObject().put(
+                        "functionDeclarations",
+                        JSONArray()
+                            .put(openAppDecl)
+                            .put(controlPhoneDecl)
+                            .put(inspectScreenDecl)
+                            .put(phoneToolDecl)
+                    )
                 )
             )
         }
@@ -256,12 +310,16 @@ object GeminiLiveProtocol {
         if (calls != null) {
             for (i in 0 until calls.length()) {
                 val call = calls.optJSONObject(i) ?: continue
-                if (call.optString("name") == "open_app") {
-                    val id = call.optString("id")
-                    val appName = call.optJSONObject("args")?.optString("app_name").orEmpty()
+                val name = call.optString("name")
+                val id = call.optString("id")
+                val args = call.optJSONObject("args") ?: JSONObject()
+                if (name == "open_app") {
+                    val appName = args.optString("app_name")
                     if (appName.isNotBlank()) {
                         out += LiveServerEvent.OpenAppToolCall(id, appName)
                     }
+                } else if (name.isNotBlank()) {
+                    out += LiveServerEvent.FunctionToolCall(id, name, args)
                 }
             }
         }
@@ -411,7 +469,8 @@ class GeminiLiveSession(
     private val onAssistantDelta: (String, Boolean) -> Unit,
     private val onTurnFinished: () -> Unit,
     private val onOpenAppTool: (String) -> String,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onFunctionTool: (suspend (String, JSONObject) -> String)? = null
 ) {
     private var ws: WebSocket? = null
     private var captureJob: Job? = null
@@ -589,6 +648,16 @@ class GeminiLiveSession(
                             scope.launch(Dispatchers.Main) {
                                 val result = onOpenAppTool(ev.appName)
                                 val respJson = GeminiLiveProtocol.buildToolResponseJson(ev.callId, "open_app", result)
+                                webSocket.send(respJson)
+                            }
+                        }
+
+                        is LiveServerEvent.FunctionToolCall -> {
+                            scope.launch(Dispatchers.Main) {
+                                val result = runCatching {
+                                    onFunctionTool?.invoke(ev.name, ev.args) ?: "Tool ${ev.name} is not enabled yet."
+                                }.getOrElse { it.message ?: "Tool error" }
+                                val respJson = GeminiLiveProtocol.buildToolResponseJson(ev.callId, ev.name, result)
                                 webSocket.send(respJson)
                             }
                         }

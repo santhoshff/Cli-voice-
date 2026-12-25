@@ -399,6 +399,10 @@ class HybridNeuralSpeechSink(
         return when (cfg.provider) {
             LlmProvider.GEMINI -> synthesizeGeminiPcm24k(text, cfg, preset, itemEpoch)
             LlmProvider.OPENAI_COMPAT -> synthesizeOpenAiPcm24k(text, cfg, preset)
+            LlmProvider.ANTHROPIC,
+            LlmProvider.OPENROUTER,
+            LlmProvider.DEEPSEEK,
+            LlmProvider.CUSTOM -> null
         }
     }
 
