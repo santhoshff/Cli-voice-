@@ -188,4 +188,34 @@ class FreediveFeaturesTest {
         assertEquals("echo", NeuralSpeechProtocol.openAiVoiceFor(VoicePreset.ATLAS))
         assertEquals("fable", NeuralSpeechProtocol.openAiVoiceFor(VoicePreset.KAVIN))
     }
+
+    @Test
+    fun `GeminiSseModelGateway sends thinkingBudget 0 and falls back on unsupported thinking HTTP 400`() = runTest {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":{"message":"Unknown field thinkingConfig"}}"""))
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("""data: {"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"Fast reply!"}]}}]}""" + "\n\n")
+        )
+        server.start()
+        try {
+            val gw = GeminiSseModelGateway(
+                model = "legacy-gemini-test",
+                apiKeyProvider = { "test-key" },
+                baseUrl = server.url("/v1beta/models").toString(),
+                client = OkHttpClient()
+            )
+            val tokens = gw.streamResponse("Hi").toList()
+            assertEquals(listOf("Fast reply!"), tokens)
+
+            val firstReqBody = JSONObject(server.takeRequest().body.readUtf8())
+            assertEquals(0, firstReqBody.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+
+            val retryReqBody = JSONObject(server.takeRequest().body.readUtf8())
+            assertFalse(retryReqBody.getJSONObject("generationConfig").has("thinkingConfig"))
+        } finally {
+            server.shutdown()
+        }
+    }
 }

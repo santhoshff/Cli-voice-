@@ -129,21 +129,20 @@ object NeuralSpeechProtocol {
                 if (ch != '.' || i == text.lastIndex || text[i + 1].isWhitespace()) {
                     return i
                 }
-            } else if (!spokenFirstClause && i >= 28 && (ch == ',' || ch == ';' || ch == ':')) {
+            } else if (!spokenFirstClause && i >= 18 && (ch == ',' || ch == ';' || ch == ':')) {
                 return i
             }
         }
-        val cap = if (spokenFirstClause) 150 else 72
+        val cap = if (spokenFirstClause) 130 else 44
         return if (text.length >= cap) text.lastIndexOf(' ') else -1
     }
 }
 
 /**
- * Neural human speech sink for Mic dictation, Text replies, and Settings voice previews:
- *  - Uses Gemini Neural TTS (`gemini-2.5-flash-preview-tts` / `BidiGenerateContent` Live Voice fallback)
- *    or OpenAI Neural TTS (`/v1/audio/speech` PCM) for ChatGPT / Gemini / Claude-grade human voice.
- *  - Prefetches sentence N+1 audio while sentence N plays so multi-sentence replies flow seamlessly.
- *  - Falls back to [ClauseStreamingTts] only when offline or no compatible API key is set.
+ * Low-latency streaming neural speech sink for Mic dictation, Text replies, and Settings voice previews:
+ *  - Preserves exact Gemini (`Aoede`, `Zephyr`, `Kore`, `Charon`, `Puck`, `Orus`) and OpenAI neural voice IDs.
+ *  - Streams 24 kHz PCM chunks straight into [AudioTrack] as each chunk arrives (no waiting for TurnComplete).
+ *  - Remembers the working TTS path per API key so subsequent turns never waste round trips on failing endpoints.
  */
 class HybridNeuralSpeechSink(
     private val context: Context,
@@ -157,10 +156,14 @@ class HybridNeuralSpeechSink(
         val epoch: Long,
         val text: String,
         val preset: VoicePreset,
-        val audioDeferred: Deferred<List<ByteArray>?>
+        val chunkChannel: Channel<ByteArray>,
+        val producedAudio: CompletableDeferred<Boolean>
     )
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private val workingRestTtsByKey = java.util.concurrent.ConcurrentHashMap<Int, String>()
+    private val preferBidiByKey = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+
     private val fallbackTts = ClauseStreamingTts(context) {
         if (pendingNeuralCount.get() == 0 && streamEnded) {
             onFinishedAll()
@@ -243,7 +246,7 @@ class HybridNeuralSpeechSink(
         fallbackTts.stopNow()
         val ch = playbackChannel
         while (ch?.tryReceive()?.isSuccess == true) {
-            // Drain pending queued sentences immediately
+            // Drain queued sentences immediately
         }
         runCatching {
             audioTrack?.pause()
@@ -276,12 +279,28 @@ class HybridNeuralSpeechSink(
     private fun enqueueNeuralSentence(sentence: String, preset: VoicePreset, itemEpoch: Long) {
         ensurePlayerStarted()
         val cfgSnapshot = config
-        val deferred = scope.async(Dispatchers.IO) {
-            if (epoch.get() != itemEpoch) return@async null
-            synthesizeNeuralPcm24k(sentence, cfgSnapshot, preset, itemEpoch)
-        }
+        val chunkCh = Channel<ByteArray>(Channel.UNLIMITED)
+        val produced = CompletableDeferred<Boolean>()
         pendingNeuralCount.incrementAndGet()
-        playbackChannel?.trySend(QueuedSentence(itemEpoch, sentence, preset, deferred))
+
+        scope.launch(Dispatchers.IO) {
+            var gotAudio = false
+            try {
+                if (epoch.get() == itemEpoch) {
+                    gotAudio = streamNeuralPcm24k(sentence, cfgSnapshot, preset, itemEpoch) { pcm ->
+                        if (pcm.isNotEmpty() && epoch.get() == itemEpoch) {
+                            gotAudio = true
+                            chunkCh.trySend(pcm)
+                        }
+                    }
+                }
+            } finally {
+                produced.complete(gotAudio)
+                chunkCh.close()
+            }
+        }
+
+        playbackChannel?.trySend(QueuedSentence(itemEpoch, sentence, preset, chunkCh, produced))
     }
 
     private fun ensurePlayerStarted() {
@@ -291,13 +310,22 @@ class HybridNeuralSpeechSink(
         playbackWorker = scope.launch(Dispatchers.IO) {
             for (item in ch) {
                 try {
-                    if (epoch.get() != item.epoch) continue
-                    val chunks = item.audioDeferred.await()
-                    if (epoch.get() != item.epoch) continue
-                    if (!chunks.isNullOrEmpty()) {
-                        playPcmChunks(chunks, item.epoch)
-                    } else {
-                        // Offline/API failure fallback so the user still hears a voice
+                    if (epoch.get() != item.epoch) {
+                        item.chunkChannel.close()
+                        continue
+                    }
+                    val track = getOrCreateTrack()
+                    for (pcm in item.chunkChannel) {
+                        if (epoch.get() != item.epoch) break
+                        if (pcm.isNotEmpty() && track != null) {
+                            runCatching {
+                                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
+                                track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                            }
+                        }
+                    }
+                    val hadAudio = item.producedAudio.await()
+                    if (!hadAudio && epoch.get() == item.epoch) {
                         usedOfflineFallbackInTurn = true
                         withContext(Dispatchers.Main) {
                             if (epoch.get() == item.epoch) {
@@ -315,18 +343,6 @@ class HybridNeuralSpeechSink(
                         }
                     }
                 }
-            }
-        }
-    }
-
-    private fun playPcmChunks(chunks: List<ByteArray>, itemEpoch: Long) {
-        val track = getOrCreateTrack() ?: return
-        for (pcm in chunks) {
-            if (epoch.get() != itemEpoch) break
-            if (pcm.isEmpty()) continue
-            runCatching {
-                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) track.play()
-                track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
             }
         }
     }
@@ -390,85 +406,143 @@ class HybridNeuralSpeechSink(
         }
     }
 
-    private suspend fun synthesizeNeuralPcm24k(
+    private suspend fun streamNeuralPcm24k(
         text: String,
         cfg: LlmConfig,
         preset: VoicePreset,
-        itemEpoch: Long
-    ): List<ByteArray>? {
+        itemEpoch: Long,
+        onChunk: (ByteArray) -> Unit
+    ): Boolean {
         return when (cfg.provider) {
-            LlmProvider.GEMINI -> synthesizeGeminiPcm24k(text, cfg, preset, itemEpoch)
-            LlmProvider.OPENAI_COMPAT -> synthesizeOpenAiPcm24k(text, cfg, preset)
+            LlmProvider.GEMINI -> streamGeminiPcm24k(text, cfg, preset, itemEpoch, onChunk)
+            LlmProvider.OPENAI_COMPAT -> streamOpenAiPcm24k(text, cfg, preset, itemEpoch, onChunk)
             LlmProvider.ANTHROPIC,
             LlmProvider.OPENROUTER,
             LlmProvider.DEEPSEEK,
-            LlmProvider.CUSTOM -> null
+            LlmProvider.CUSTOM -> false
         }
     }
 
-    private suspend fun synthesizeGeminiPcm24k(
+    private suspend fun streamGeminiPcm24k(
         text: String,
         cfg: LlmConfig,
         preset: VoicePreset,
-        itemEpoch: Long
-    ): List<ByteArray>? {
+        itemEpoch: Long,
+        onChunk: (ByteArray) -> Unit
+    ): Boolean {
         val voiceName = GeminiLiveProtocol.liveVoiceNameFor(preset)
+        val keyHash = cfg.apiKey.hashCode()
         val discovered = ModelDiscoveryService.cachedModels(cfg.apiKey, cfg.baseUrl)
-            ?: ModelDiscoveryService.discoverModels(cfg.apiKey, cfg.baseUrl, client).getOrNull()
-
-        val ttsCandidates = buildList {
-            discovered?.ttsModels?.forEach { add(it) }
-            NeuralSpeechProtocol.FALLBACK_TTS_MODELS.forEach { if (!contains(it)) add(it) }
+        if (discovered == null) {
+            ModelDiscoveryService.warmUpAsync(scope, cfg.apiKey, cfg.baseUrl)
         }
 
-        val restPayload = NeuralSpeechProtocol.buildGeminiRestTtsJson(text, voiceName)
-        for (model in ttsCandidates) {
-            if (epoch.get() != itemEpoch) return null
-            val endpoint = "${cfg.baseUrl.trimEnd('/')}/$model:generateContent"
-            val req = Request.Builder()
-                .url(endpoint)
-                .header("x-goog-api-key", cfg.apiKey)
-                .post(restPayload.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            val chunks = runCatching {
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use emptyList()
-                    NeuralSpeechProtocol.extractGeminiRestTtsAudioChunks(resp.body?.string().orEmpty())
+        if (preferBidiByKey[keyHash] != true) {
+            val cachedModel = workingRestTtsByKey[keyHash]
+            val ttsCandidates = buildList {
+                if (cachedModel != null) add(cachedModel)
+                discovered?.ttsModels?.forEach { if (!contains(it)) add(it) }
+                NeuralSpeechProtocol.FALLBACK_TTS_MODELS.forEach { if (!contains(it)) add(it) }
+            }
+
+            val restPayload = NeuralSpeechProtocol.buildGeminiRestTtsJson(text, voiceName)
+            for (model in ttsCandidates) {
+                if (epoch.get() != itemEpoch) return false
+                // Stream audio chunks over SSE first; fall back to unary JSON if SSE emits nothing
+                val streamed = streamGeminiRestTtsSse(cfg.baseUrl, model, cfg.apiKey, restPayload, itemEpoch, onChunk)
+                if (streamed) {
+                    workingRestTtsByKey[keyHash] = model
+                    return true
                 }
-            }.getOrDefault(emptyList())
-            if (chunks.isNotEmpty()) return chunks
+                val unaryEndpoint = "${cfg.baseUrl.trimEnd('/')}/$model:generateContent"
+                val req = Request.Builder()
+                    .url(unaryEndpoint)
+                    .header("x-goog-api-key", cfg.apiKey)
+                    .post(restPayload.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                val chunks = runCatching {
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use emptyList()
+                        NeuralSpeechProtocol.extractGeminiRestTtsAudioChunks(resp.body?.string().orEmpty())
+                    }
+                }.getOrDefault(emptyList())
+                if (chunks.isNotEmpty()) {
+                    chunks.forEach(onChunk)
+                    workingRestTtsByKey[keyHash] = model
+                    return true
+                }
+            }
         }
 
-        // Fallback to single-turn BidiGenerateContent Live Audio WebSocket if REST TTS model isn't enabled
+        // Fast streaming WebSocket Live Audio fallback (pushes chunks immediately as generated)
         val liveCandidates = buildList {
             discovered?.liveAudioModels?.forEach { add(it) }
             GeminiLiveProtocol.FALLBACK_LIVE_MODELS.forEach { if (!contains(it)) add(it) }
         }
         for (liveModel in liveCandidates) {
-            if (epoch.get() != itemEpoch) return null
-            val liveChunks = synthesizeViaBidiWebSocket(text, cfg.apiKey, liveModel, voiceName, itemEpoch)
-            if (!liveChunks.isNullOrEmpty()) return liveChunks
+            if (epoch.get() != itemEpoch) return false
+            val ok = streamViaBidiWebSocket(text, cfg.apiKey, liveModel, voiceName, itemEpoch, onChunk)
+            if (ok) {
+                preferBidiByKey[keyHash] = true
+                return true
+            }
         }
-        return null
+        return false
     }
 
-    private suspend fun synthesizeViaBidiWebSocket(
+    private fun streamGeminiRestTtsSse(
+        baseUrl: String,
+        model: String,
+        apiKey: String,
+        restPayload: String,
+        itemEpoch: Long,
+        onChunk: (ByteArray) -> Unit
+    ): Boolean {
+        val sseEndpoint = "${baseUrl.trimEnd('/')}/$model:streamGenerateContent?alt=sse"
+        val req = Request.Builder()
+            .url(sseEndpoint)
+            .header("x-goog-api-key", apiKey)
+            .post(restPayload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return runCatching {
+            var emitted = false
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val src = resp.body?.source() ?: return@use false
+                while (epoch.get() == itemEpoch) {
+                    val line = src.readUtf8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val jsonStr = line.removePrefix("data:").trim()
+                    if (jsonStr.isEmpty() || jsonStr == "[DONE]") continue
+                    val chunks = NeuralSpeechProtocol.extractGeminiRestTtsAudioChunks(jsonStr)
+                    for (pcm in chunks) {
+                        emitted = true
+                        onChunk(pcm)
+                    }
+                }
+                emitted
+            }
+        }.getOrDefault(false)
+    }
+
+    private suspend fun streamViaBidiWebSocket(
         text: String,
         apiKey: String,
         model: String,
         voiceName: String,
-        itemEpoch: Long
-    ): List<ByteArray>? = withTimeoutOrNull(12_000L) {
+        itemEpoch: Long,
+        onChunk: (ByteArray) -> Unit
+    ): Boolean = withTimeoutOrNull(12_000L) {
         suspendCancellableCoroutine { cont ->
-            val chunks = mutableListOf<ByteArray>()
+            val emittedAny = AtomicBoolean(false)
             val completed = AtomicBoolean(false)
             val wsUrl =
                 "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
             val req = Request.Builder().url(wsUrl).build()
 
-            fun finish(result: List<ByteArray>?) {
+            fun finish(success: Boolean) {
                 if (completed.compareAndSet(false, true) && cont.isActive) {
-                    cont.resumeWith(Result.success(result))
+                    cont.resumeWith(Result.success(success))
                 }
             }
 
@@ -476,7 +550,7 @@ class HybridNeuralSpeechSink(
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (epoch.get() != itemEpoch) {
                         webSocket.close(1000, "cancelled")
-                        finish(null)
+                        finish(false)
                         return
                     }
                     webSocket.send(NeuralSpeechProtocol.buildBidiSpeakSetupJson(model, voiceName))
@@ -488,7 +562,7 @@ class HybridNeuralSpeechSink(
                 private fun handle(webSocket: WebSocket, raw: String) {
                     if (epoch.get() != itemEpoch) {
                         webSocket.close(1000, "cancelled")
-                        finish(null)
+                        finish(false)
                         return
                     }
                     for (ev in GeminiLiveProtocol.parseServerFrame(raw)) {
@@ -496,15 +570,18 @@ class HybridNeuralSpeechSink(
                             LiveServerEvent.SetupComplete -> {
                                 webSocket.send(GeminiLiveProtocol.buildTextTurnJson(text))
                             }
-                            is LiveServerEvent.AudioChunk -> chunks += ev.pcm24k
+                            is LiveServerEvent.AudioChunk -> {
+                                emittedAny.set(true)
+                                onChunk(ev.pcm24k)
+                            }
                             LiveServerEvent.TurnComplete -> {
                                 webSocket.close(1000, "done")
-                                finish(chunks.toList())
+                                finish(emittedAny.get())
                                 return
                             }
                             is LiveServerEvent.Error -> {
                                 webSocket.close(1000, "error")
-                                finish(null)
+                                finish(emittedAny.get())
                                 return
                             }
                             else -> Unit
@@ -514,11 +591,11 @@ class HybridNeuralSpeechSink(
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     webSocket.close(1000, null)
-                    finish(if (chunks.isNotEmpty()) chunks.toList() else null)
+                    finish(emittedAny.get())
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    finish(if (chunks.isNotEmpty()) chunks.toList() else null)
+                    finish(emittedAny.get())
                 }
             })
 
@@ -526,13 +603,15 @@ class HybridNeuralSpeechSink(
                 runCatching { ws.close(1000, "cancelled") }
             }
         }
-    }
+    } ?: false
 
-    private fun synthesizeOpenAiPcm24k(
+    private fun streamOpenAiPcm24k(
         text: String,
         cfg: LlmConfig,
-        preset: VoicePreset
-    ): List<ByteArray>? {
+        preset: VoicePreset,
+        itemEpoch: Long,
+        onChunk: (ByteArray) -> Unit
+    ): Boolean {
         val cleanBase = cfg.baseUrl.trimEnd('/')
         val rootBase = if (cleanBase.endsWith("/chat/completions")) {
             cleanBase.removeSuffix("/chat/completions")
@@ -549,14 +628,23 @@ class HybridNeuralSpeechSink(
                 .header("Authorization", "Bearer ${cfg.apiKey}")
                 .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            val pcm = runCatching {
+            val ok = runCatching {
+                var emitted = false
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    resp.body?.bytes()?.takeIf { it.isNotEmpty() }
+                    if (!resp.isSuccessful) return@use false
+                    val stream = resp.body?.byteStream() ?: return@use false
+                    val buf = ByteArray(4096)
+                    while (epoch.get() == itemEpoch) {
+                        val read = stream.read(buf)
+                        if (read <= 0) break
+                        emitted = true
+                        onChunk(buf.copyOf(read))
+                    }
+                    emitted
                 }
-            }.getOrNull()
-            if (pcm != null) return listOf(pcm)
+            }.getOrDefault(false)
+            if (ok) return true
         }
-        return null
+        return false
     }
 }

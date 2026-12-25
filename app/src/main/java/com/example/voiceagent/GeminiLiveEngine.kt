@@ -491,15 +491,16 @@ class GeminiLiveSession(
         isModelSpeaking = false
         onState(AgentState.THINKING, "Connecting…", 0.02f)
 
+        ModelDiscoveryService.warmUpAsync(scope, apiKey, baseRestUrl)
+        val candidates = resolveCandidateModelsSync()
         scope.launch(Dispatchers.IO) {
-            val candidates = resolveCandidateModels()
             if (closedByUser) return@launch
             connectWithFallback(
                 candidates = candidates,
                 index = 0,
                 includeTranscriptions = true,
                 includeTools = true,
-                includeLowLatencyHints = false
+                includeLowLatencyHints = true
             )
         }
     }
@@ -518,11 +519,10 @@ class GeminiLiveSession(
         releaseAudio()
     }
 
-    private suspend fun resolveCandidateModels(): List<String> {
+    private fun resolveCandidateModelsSync(): List<String> {
         val list = linkedSetOf<String>()
         if (preferredLiveModel.isNotBlank()) list += preferredLiveModel
         val discovered = ModelDiscoveryService.cachedModels(apiKey, baseRestUrl)
-            ?: ModelDiscoveryService.discoverModels(apiKey, baseRestUrl, client).getOrNull()
         discovered?.liveAudioModels?.forEach { list += it }
         GeminiLiveProtocol.FALLBACK_LIVE_MODELS.forEach { list += it }
         return list.toList()

@@ -236,26 +236,48 @@ class GeminiSseModelGateway(
                 .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
         )
 
-        val payload = JSONObject()
-            .put(
-                "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", VOICE_SYSTEM_PROMPT)))
-            )
-            .put("contents", contents)
+        fun buildPayload(disableThinking: Boolean): JSONObject {
+            val genCfg = JSONObject().put("maxOutputTokens", 300)
+            if (disableThinking) {
+                genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+            return JSONObject()
+                .put(
+                    "systemInstruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", VOICE_SYSTEM_PROMPT)))
+                )
+                .put("contents", contents)
+                .put("generationConfig", genCfg)
+        }
 
-        val request = Request.Builder()
-            .url(endpoint)
-            .header("x-goog-api-key", apiKeyProvider())
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        fun executeCall(disableThinking: Boolean): okhttp3.Response {
+            val request = Request.Builder()
+                .url(endpoint)
+                .header("x-goog-api-key", apiKeyProvider())
+                .post(buildPayload(disableThinking).toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            return client.newCall(request).execute()
+        }
 
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                val err = response.body?.string()
-                throw IllegalStateException(extractApiErrorMessage(response.code, err))
+        var response = executeCall(disableThinking = !unsupportedThinkingModels.contains(model))
+        if (!response.isSuccessful && response.code == 400) {
+            val errBody = response.body?.string()
+            response.close()
+            if (errBody?.contains("thinking", ignoreCase = true) == true) {
+                unsupportedThinkingModels[model] = true
+                response = executeCall(disableThinking = false)
+            } else {
+                throw IllegalStateException(extractApiErrorMessage(400, errBody))
+            }
+        }
+
+        response.use { okResp ->
+            if (!okResp.isSuccessful) {
+                val err = okResp.body?.string()
+                throw IllegalStateException(extractApiErrorMessage(okResp.code, err))
             }
 
-            val source = response.body?.source() ?: return@use
+            val source = okResp.body?.source() ?: return@use
             while (currentCoroutineContext().isActive) {
                 val line = source.readUtf8Line() ?: break
                 if (!line.startsWith("data:")) continue
@@ -267,7 +289,9 @@ class GeminiSseModelGateway(
                 val first = candidates.optJSONObject(0) ?: continue
                 val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: continue
                 for (i in 0 until parts.length()) {
-                    val delta = parts.optJSONObject(i)?.optString("text").orEmpty()
+                    val part = parts.optJSONObject(i) ?: continue
+                    if (part.optBoolean("thought", false)) continue
+                    val delta = part.optString("text")
                     if (delta.isNotEmpty()) emit(delta)
                 }
             }
@@ -276,6 +300,7 @@ class GeminiSseModelGateway(
 
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        val unsupportedThinkingModels = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     }
 }
 
@@ -411,6 +436,7 @@ class AnthropicSseModelGateway(
  */
 object MultimodalPlannerClient {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private val unsupportedPlannerThinking = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     suspend fun requestCompletion(
         config: LlmConfig,
@@ -458,20 +484,41 @@ object MultimodalPlannerClient {
                 )
             )
         }
-        val payload = JSONObject()
-            .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
-            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put("generationConfig", JSONObject().put("maxOutputTokens", maxTokens).put("temperature", 0.2))
+        fun buildPayload(disableThinking: Boolean): JSONObject {
+            val genCfg = JSONObject().put("maxOutputTokens", maxTokens).put("temperature", 0.2)
+            if (disableThinking) {
+                genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+            return JSONObject()
+                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+                .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+                .put("generationConfig", genCfg)
+        }
 
-        val req = Request.Builder()
-            .url(endpoint)
-            .header("x-goog-api-key", config.apiKey)
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        fun runCall(disableThinking: Boolean): okhttp3.Response {
+            val req = Request.Builder()
+                .url(endpoint)
+                .header("x-goog-api-key", config.apiKey)
+                .post(buildPayload(disableThinking).toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            return client.newCall(req).execute()
+        }
 
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error(extractApiErrorMessage(resp.code, raw))
+        var resp = runCall(disableThinking = !unsupportedPlannerThinking.contains(config.model))
+        if (!resp.isSuccessful && resp.code == 400) {
+            val errBody = resp.body?.string().orEmpty()
+            resp.close()
+            if (errBody.contains("thinking", ignoreCase = true)) {
+                unsupportedPlannerThinking[config.model] = true
+                resp = runCall(disableThinking = false)
+            } else {
+                error(extractApiErrorMessage(400, errBody))
+            }
+        }
+
+        resp.use { okResp ->
+            val raw = okResp.body?.string().orEmpty()
+            if (!okResp.isSuccessful) error(extractApiErrorMessage(okResp.code, raw))
             val root = JSONObject(raw)
             val cand = root.optJSONArray("candidates")?.optJSONObject(0) ?: error("No candidate returned.")
             val resParts = cand.optJSONObject("content")?.optJSONArray("parts") ?: error("Empty model response.")
@@ -882,9 +929,9 @@ class AndroidSpeechRecognizerBridge(
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 200L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 350L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 160L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 280L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 380L)
             }
             sr.startListening(intent)
         }

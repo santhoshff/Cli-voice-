@@ -649,6 +649,10 @@ class ReactiveAgentController(
         val streamId = ++activeStreamId
         val speakAloud = alwaysSpeakReplies || _uiState.value.isLiveMode
         awaitingSpeechPlayback = speakAloud
+        if (speakAloud && fullText.isNotBlank()) {
+            speechSink?.onToken(fullText)
+            speechSink?.finishStream()
+        }
         _uiState.update {
             it.copy(
                 agentState = AgentState.SPEAKING,
@@ -664,12 +668,10 @@ class ReactiveAgentController(
                 ensureActive()
                 val token = if (idx == 0) word else " $word"
                 val rms = 0.09f + 0.12f * kotlin.math.abs(kotlin.math.sin(idx * 0.85)).toFloat()
-                if (speakAloud) speechSink?.onToken(token)
                 emit(AgentEvent.StreamToken(streamId = streamId, token = token, rms = rms))
-                delay(45)
+                delay(14)
             }
             ensureActive()
-            if (speakAloud) speechSink?.finishStream()
             emit(AgentEvent.StreamFinished(streamId = streamId))
         }
     }

@@ -101,16 +101,21 @@ class DeviceAgentRunner(
         if (prefs.workspaceMode != WorkspaceMode.WATCH || !prefs.agentModeEnabled) return false
         if (LunaControlService.current == null) return false
 
-        // Heuristic: device/screen/app instructions route to Watch Luna planner; general chat goes straight to streaming voice
-        val actionKeywords = listOf(
-            "open ", "tap ", "click ", "press ", "scroll ", "swipe ", "type ", "enter ",
-            "search ", "find ", "check ", "what's on ", "what is on ", "this screen",
-            "this app", "current screen", "go to ", "switch to ", "hide keyboard",
-            "go back", "go home", "turn on ", "turn off ", "enable ", "disable ",
-            "stopwatch", "settings", "youtube", "instagram", "whatsapp", "clock",
-            "calculator", "files", "chrome", "gmail", "notes"
+        // Keep normal voice/chat questions on the ultra-fast streaming LLM path;
+        // only route explicit phone/UI automation commands through the multi-step Accessibility planner.
+        val imperativePrefixes = listOf(
+            "open ", "launch ", "tap ", "click ", "long press ", "hold ", "scroll ",
+            "swipe ", "type ", "hide keyboard", "go back", "go home", "switch to ",
+            "turn on ", "turn off "
         )
-        return actionKeywords.any { lower.contains(it) }
+        val screenTargets = listOf(
+            "this screen", "my screen", "on screen", "what's on screen", "what is on screen",
+            "this app", "current app", "current screen", "in clock", "in settings",
+            "in youtube", "on youtube", "in instagram", "on instagram", "in chrome",
+            "in files", "in calculator", "in gmail", "into \"", " -> "
+        )
+        return imperativePrefixes.any { lower.startsWith(it) } ||
+            screenTargets.any { lower.contains(it) }
     }
 
     suspend fun executeGoal(goal: String, fromOverlay: Boolean = false): AgentTaskResult {

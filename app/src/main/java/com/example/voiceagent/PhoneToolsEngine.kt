@@ -614,7 +614,12 @@ object PhoneToolsEngine {
 
     data class InstalledApp(val label: String, val packageName: String)
 
+    @Volatile private var cachedApps: List<InstalledApp>? = null
+    @Volatile private var cachedAppsAtMs: Long = 0L
+
     fun listInstalledApps(context: Context): List<InstalledApp> {
+        val now = System.currentTimeMillis()
+        cachedApps?.takeIf { now - cachedAppsAtMs < 30_000L }?.let { return it }
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val activities = runCatching { pm.queryIntentActivities(mainIntent, PackageManager.MATCH_ALL) }
@@ -626,6 +631,10 @@ object PhoneToolsEngine {
                 InstalledApp(label, pkg)
             } else null
         }.distinctBy { it.packageName }.sortedBy { it.label.lowercase(Locale.ROOT) }
+            .also {
+                cachedApps = it
+                cachedAppsAtMs = now
+            }
     }
 
     fun resolveLauncherApp(context: Context, query: String): InstalledApp? {
